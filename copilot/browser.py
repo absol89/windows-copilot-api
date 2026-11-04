@@ -113,6 +113,9 @@ class BrowserCopilot:
             # contradicted the browser's client hints (issue #57).
             launch_kwargs = dict(
                 headless=self.headless,
+                # Playwright otherwise disables Chromium's process sandbox by default.
+                # The interactive Edge login handles Microsoft credentials, so keep it on.
+                chromium_sandbox=True,
                 args=["--disable-blink-features=AutomationControlled"],
                 ignore_default_args=["--enable-automation"],
             )

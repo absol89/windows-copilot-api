@@ -52,6 +52,11 @@ For independent state storage set COPILOT_SESSION_DIR to an app-owned private
 folder. To use installed Edge or Chrome for *gateway authorization* set
 COPILOT_BROWSER_CHANNEL=msedge or chrome. This still uses a gateway-owned
 persistent browser context, not the user's daily browsing profile.
+The gateway enables Edge's Chromium process sandbox during interactive sign-in;
+it does not require disabling the browser sandbox to capture authorization.
+Managed-device policies that prohibit browser automation or remote debugging
+may still prevent this unofficial gateway from working. Human-verification
+challenges remain for the account holder to complete manually.
 
 The interface is unofficial and is not a Microsoft-supported Copilot API.
 
