@@ -21,7 +21,7 @@ from curl_cffi.requests import CurlWsFlag, Session
 from .models import AbstractProvider, Conversation, ImageType
 from .protocol import (
     CHATHUB_URL, HANDSHAKE, HUB_PARAMS, MSA_TENANT, PING, VARIANTS,
-    TurnParser, chat_frame, encode, split_records,
+    TurnParser, chat_frame, chat_origin, encode, split_records,
 )
 
 # curl_cffi's WebSocket.recv() loops on CURLE_AGAIN forever (select() then retry)
@@ -104,6 +104,8 @@ class Copilot(AbstractProvider):
         request_id = str(uuid.uuid4())
         session_id = str(uuid.uuid4())
         hub_params = dict(HUB_PARAMS)
+        if tenant != MSA_TENANT:
+            hub_params["source"] = "officeweb"
         if license_type:
             hub_params["licenseType"] = license_type
         if scenario:
@@ -126,7 +128,7 @@ class Copilot(AbstractProvider):
                          + urlencode(query, quote_via=quote, safe=","))
 
         with Session(timeout=timeout, proxy=proxy, impersonate="chrome",
-                     headers={"Origin": "https://copilot.com"}) as session:
+                     headers={"Origin": chat_origin(tenant)}) as session:
             try:
                 wss = session.ws_connect(websocket_url)
             except CurlError as exc:

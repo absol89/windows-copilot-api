@@ -29,7 +29,20 @@ from typing import List, Optional, Union
 CHATHUB_URL = "wss://substrate.office.com/m365Copilot/Chathub/{oid}@{tenant}"
 # Consumer (Microsoft account) users are routed through the MSA tenant.
 MSA_TENANT = "84df9e7f-e9f6-40af-b435-aaaaaaaaaaaa"
+CONSUMER_CHAT_ORIGIN = "https://copilot.com"
+ORGANIZATION_CHAT_ORIGIN = "https://copilot.cloud.microsoft"
 RECORD_SEPARATOR = "\x1e"
+
+
+def chat_origin(tenant: str) -> str:
+    """Use the observed, account-specific Copilot chat web origin.
+
+    The work-account Chathub route was verified in the official Microsoft 365
+    Copilot web client. Never select the work origin for the consumer tenant.
+    """
+    if not tenant:
+        raise ValueError("Copilot chat origin requires a verified tenant")
+    return CONSUMER_CHAT_ORIGIN if tenant == MSA_TENANT else ORGANIZATION_CHAT_ORIGIN
 
 # --- auth: the chat token is minted through copilot.com's MSAL broker ---------
 TOKEN_URL = "https://login.microsoftonline.com/9188040d-6c67-4c5b-b112-36a304b66dad/oauth2/v2.0/token"
@@ -42,6 +55,8 @@ TOKEN_ORIGIN = "https://copilot.com"  # SPA refresh tokens are only redeemable c
 
 # --- chat socket query string (besides the per-turn ids and token) ------------
 HUB_PARAMS = {
+    # Keep the previously observed consumer spelling until that browser route
+    # is recaptured; organizational Copilot uses unquoted "officeweb".
     "source": '"officeweb"',
     "product": "Office",
     "agentHost": "Bizchat.FullScreen",

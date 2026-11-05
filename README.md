@@ -278,6 +278,15 @@ Microsoft 365 Copilot backend. The bridge talks to it directly over HTTP — a
 WebSocket to `substrate.office.com` (see [copilot/protocol.py](copilot/protocol.py)) —
 authenticated with your signed-in chat token:
 
+For organizational accounts, the gateway uses the `copilot.cloud.microsoft`
+chat WebSocket origin and unquoted `source=officeweb`, matching a captured
+Microsoft 365 Copilot Chat connection with the `Starter` license and
+`OfficeWebIncludedCopilot` scenario. The consumer route remains unchanged.
+This compatibility adjustment has offline tests, but **does not establish
+successful live chat or approval for use with company data**; organizational
+use must follow the organization's IT/security policies. A failure on a first
+request can leave its conversation identity uncertain; do not replay it.
+
 - **At sign-in:** `python -m copilot login` captures the chat token (valid ~8
   hours) and a refresh token into `session/token.json`.
 - **When the token expires:** it's renewed over plain HTTP with the refresh

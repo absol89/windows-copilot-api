@@ -15,7 +15,7 @@ from copilot.capabilities import (
     resolve_model,
     save_discovered_models,
 )
-from copilot.protocol import chat_frame
+from copilot.protocol import HUB_PARAMS, chat_frame, chat_origin
 from copilot.client import CopilotClient
 from copilot.browser import BrowserCopilot
 from copilot.protocol import MSA_TENANT
@@ -89,6 +89,65 @@ class CapabilityTests(unittest.TestCase):
         )
         self.assertEqual(frame["arguments"][0]["tone"], "Gpt_5_6_Reasoning")
 
+    def test_company_and_consumer_chat_origins_are_isolated(self):
+        self.assertEqual(chat_origin(MSA_TENANT), "https://copilot.com")
+        self.assertEqual(chat_origin("tenant-work"), "https://copilot.cloud.microsoft")
+        with self.assertRaisesRegex(ValueError, "verified tenant"):
+            chat_origin("")
+
+    def test_source_preserves_consumer_route_until_it_is_recaptured(self):
+        self.assertEqual(HUB_PARAMS["source"], '"officeweb"')
+
+    def test_driver_uses_tenant_origin_and_exact_query_parameters(self):
+        from copilot.driver import Copilot
+        from urllib.parse import parse_qs, urlparse
+
+        observations = []
+
+        class MockSocket:
+            def send(self, *_args):
+                pass
+
+        class MockSession:
+            def __init__(self, **kwargs):
+                self.headers = kwargs["headers"]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                pass
+
+            def ws_connect(self, url):
+                observations.append((self.headers["Origin"], parse_qs(urlparse(url).query)))
+                return MockSocket()
+
+        with patch("copilot.driver.Session", side_effect=MockSession), \
+             patch.object(Copilot, "_read_stream", side_effect=lambda *_args: iter(["OK"])):
+            driver = Copilot()
+            for tenant, license_type, scenario in (
+                (MSA_TENANT, "Free", "OfficeWebFreeConsumerCopilot"),
+                ("tenant-work", "Starter", "OfficeWebIncludedCopilot"),
+            ):
+                result = list(driver.create_completion(
+                    "Hello", access_token="fake-token", oid="fake-oid", tenant=tenant,
+                    license_type=license_type, scenario=scenario,
+                    agent_host="Bizchat.FullScreen", product="Office",
+                ))
+                self.assertEqual(result, ["OK"])
+
+        self.assertEqual([origin for origin, _ in observations], [
+            "https://copilot.com", "https://copilot.cloud.microsoft"
+        ])
+        for _, query in observations:
+            self.assertEqual(query["agentHost"], ["Bizchat.FullScreen"])
+            self.assertEqual(query["product"], ["Office"])
+        self.assertEqual(observations[0][1]["source"], ['"officeweb"'])
+        self.assertEqual(observations[1][1]["source"], ["officeweb"])
+        self.assertEqual(observations[0][1]["licenseType"], ["Free"])
+        self.assertEqual(observations[1][1]["licenseType"], ["Starter"])
+        self.assertEqual(observations[1][1]["scenario"], ["OfficeWebIncludedCopilot"])
+
     def test_work_account_without_routing_proof_does_not_borrow_free_scenario(self):
         client = CopilotClient(interactive_clear=False)
         with patch.object(client, "_fresh_auth", return_value={
@@ -114,6 +173,30 @@ class CapabilityTests(unittest.TestCase):
         self.assertEqual(calls[0]["tenant"], MSA_TENANT)
         self.assertEqual(calls[0]["tone"], "Gpt_5_5_Reasoning")
         self.assertNotIn("browser", calls[0])
+
+    def test_organization_auto_preserves_captured_starter_route(self):
+        client = CopilotClient(interactive_clear=False)
+        calls = []
+
+        def driver(_prompt, **kwargs):
+            calls.append(kwargs)
+            yield "OK"
+
+        work_auth = {
+            "access_token": "opaque-token", "oid": "work-account",
+            "tenant": "work-tenant", "license_type": "Starter",
+            "scenario": "OfficeWebIncludedCopilot",
+            "agent_host": "Bizchat.FullScreen", "product": None,
+        }
+        with patch.object(client, "_fresh_auth", return_value=work_auth), \
+             patch.object(client._driver, "create_completion", side_effect=driver):
+            self.assertEqual(list(client.stream("Hello", model="copilot")), ["OK"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["tenant"], "work-tenant")
+        self.assertEqual(calls[0]["license_type"], "Starter")
+        self.assertEqual(calls[0]["scenario"], "OfficeWebIncludedCopilot")
+        self.assertEqual(calls[0]["agent_host"], "Bizchat.FullScreen")
+        self.assertEqual(calls[0]["tone"], "Magic")
 
     def test_upstream_id_requires_same_verified_account_before_any_driver_request(self):
         client = CopilotClient(interactive_clear=False)
