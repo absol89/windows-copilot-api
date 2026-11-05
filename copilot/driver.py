@@ -19,6 +19,7 @@ from curl_cffi.curl import CurlError
 from curl_cffi.requests import CurlWsFlag, Session
 
 from .models import AbstractProvider, Conversation, ImageType
+from .diagnostics import diagnostic_event, new_diagnostic_id
 from .protocol import (
     CHATHUB_URL, HANDSHAKE, HUB_PARAMS, MSA_TENANT, PING, VARIANTS,
     TurnParser, chat_frame, chat_origin, encode, split_records,
@@ -41,6 +42,11 @@ class ClearanceRequired(RuntimeError):
 
 class AuthExpired(RuntimeError):
     """The chat socket rejected the access token (expired or revoked)."""
+
+    def __init__(self, message: str, retry_safe: bool = False):
+        super().__init__(message)
+        # Only a proved 401/403 on WebSocket CONNECT may be retried.
+        self.retry_safe = retry_safe
 
 
 class Copilot(AbstractProvider):
@@ -69,6 +75,7 @@ class Copilot(AbstractProvider):
             scenario: str = None,
             agent_host: str = None,
             product: str = None,
+            diagnostic_id: str = None,
             **kwargs
         ):
         """Stream a Copilot reply to ``prompt``.
@@ -93,7 +100,8 @@ class Copilot(AbstractProvider):
         if not access_token or not oid:
             raise ValueError("A signed-in access_token and account oid are required "
                              "(see copilot.auth.load_auth).")
-        tenant = tenant or MSA_TENANT
+        if not tenant:
+            raise ValueError("Verified Copilot tenant is required; no consumer fallback.")
 
         start_of_session = conversation_id is None
         if start_of_session:
@@ -101,8 +109,20 @@ class Copilot(AbstractProvider):
             if return_conversation:
                 yield Conversation(conversation_id, CookieJar(), access_token)
 
-        request_id = str(uuid.uuid4())
-        session_id = str(uuid.uuid4())
+        diagnostic_id = diagnostic_id or new_diagnostic_id()
+        if tenant != MSA_TENANT:
+            # Captured Microsoft 365 Copilot: same UUID, compact requestId and
+            # canonical clientSessionId. Do not alter the consumer route.
+            shared = uuid.uuid4()
+            request_id, session_id = shared.hex, str(shared)
+        else:
+            request_id, session_id = str(uuid.uuid4()), str(uuid.uuid4())
+        diagnostic_event(
+            diagnostic_id, "route_checked",
+            route="consumer" if tenant == MSA_TENANT else "organization",
+            conversation="new" if start_of_session else "existing",
+            request_shape="independent_uuid" if tenant == MSA_TENANT else "joined_uuid",
+        )
         hub_params = dict(HUB_PARAMS)
         if tenant != MSA_TENANT:
             hub_params["source"] = "officeweb"
@@ -127,21 +147,42 @@ class Copilot(AbstractProvider):
         websocket_url = (CHATHUB_URL.format(oid=oid, tenant=tenant) + "?"
                          + urlencode(query, quote_via=quote, safe=","))
 
+        diagnostic_event(diagnostic_id, "socket_connect", stage="preconnect")
         with Session(timeout=timeout, proxy=proxy, impersonate="chrome",
                      headers={"Origin": chat_origin(tenant)}) as session:
             try:
                 wss = session.ws_connect(websocket_url)
             except CurlError as exc:
                 if "401" in str(exc) or "403" in str(exc):
-                    raise AuthExpired(f"Copilot rejected the access token: {exc}") from exc
+                    diagnostic_event(diagnostic_id, "upstream_failure", stage="preconnect",
+                                     reason="http_rejected_pre_send", outcome="failed")
+                    raise AuthExpired("Copilot rejected the access token before chat transmission.", retry_safe=True) from None
+                diagnostic_event(diagnostic_id, "upstream_failure", stage="preconnect",
+                                 reason="socket_failure", outcome="unknown")
                 raise
-            wss.send(HANDSHAKE, CurlWsFlag.TEXT)
-            wss.send(PING, CurlWsFlag.TEXT)
-            wss.send(encode(chat_frame(
-                prompt, request_id, session_id, start_of_session, tone=tone
-            )),
-                     CurlWsFlag.TEXT)
-            yield from self._read_stream(wss, timeout)
+            diagnostic_event(diagnostic_id, "socket_connected", stage="connected")
+            try:
+                wss.send(HANDSHAKE, CurlWsFlag.TEXT)
+                wss.send(PING, CurlWsFlag.TEXT)
+                wss.send(encode(chat_frame(
+                    prompt, request_id, session_id, start_of_session, tone=tone
+                )), CurlWsFlag.TEXT)
+                diagnostic_event(diagnostic_id, "chat_sent", stage="sent")
+                yield from self._read_stream(wss, timeout)
+                diagnostic_event(diagnostic_id, "upstream_complete", stage="complete", outcome="success")
+            except Exception as exc:
+                reason = (
+                    "human_verification" if isinstance(exc, ClearanceRequired)
+                    else "hub_auth_rejected_after_send" if isinstance(exc, AuthExpired)
+                    else "stream_timeout" if isinstance(exc, TimeoutError)
+                    else "stream_incomplete" if isinstance(exc, RuntimeError) and
+                    str(exc).startswith("COPILOT_STREAM_INCOMPLETE")
+                    else "upstream_rejected" if isinstance(exc, RuntimeError)
+                    else "socket_failure"
+                )
+                diagnostic_event(diagnostic_id, "upstream_failure", stage="response",
+                                 reason=reason, outcome="unknown")
+                raise
 
     def _read_stream(self, wss, timeout: int, idle_timeout: int = 90):
         """Consume hub records until the turn completes, yielding reply text.
@@ -157,14 +198,14 @@ class Copilot(AbstractProvider):
             idle_deadline = time.time() + idle_timeout
             try:
                 chunk = self._recv_frame(wss, min(overall_deadline, idle_deadline))
-            except Exception:
-                break  # socket closed/errored -> end of stream
+            except Exception as exc:
+                raise RuntimeError("COPILOT_STREAM_INCOMPLETE: socket closed before final acknowledgement.") from exc
             if chunk is None:  # deadline passed with no frame
                 if time.time() >= overall_deadline:
                     raise TimeoutError(f"Copilot stream exceeded {timeout}s")
                 raise TimeoutError(
                     f"Copilot chat socket went silent for {idle_timeout}s; "
-                    f"last record was {last_record!r}."
+                    "upstream outcome uncertain."
                 )
             buffer += chunk.decode("utf-8", "replace")
             *complete, buffer = buffer.split("\x1e")
@@ -175,17 +216,17 @@ class Copilot(AbstractProvider):
                 if parser.error:
                     self._raise_error(parser.error)
 
-        if not parser.done and not parser.text:
-            raise RuntimeError(f"Invalid response: {last_record}")
+        if not parser.done:
+            raise RuntimeError("COPILOT_STREAM_INCOMPLETE: missing final upstream acknowledgement.")
 
     @staticmethod
     def _raise_error(error) -> None:
         message = str(error)
         lowered = message.lower()
         if any(word in lowered for word in ("challenge", "captcha", "turnstile")):
-            raise ClearanceRequired(f"Copilot asked for human verification: {message}")
+            raise ClearanceRequired("Copilot asked for human verification.")
         if any(word in lowered for word in ("unauthorized", "token", "authentication")):
-            raise AuthExpired(f"Copilot rejected the access token: {message}")
+            raise AuthExpired("Copilot rejected authentication after chat transmission; do not replay.")
         raise RuntimeError(f"Copilot error: {message}")
 
     @staticmethod

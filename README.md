@@ -287,6 +287,36 @@ successful live chat or approval for use with company data**; organizational
 use must follow the organization's IT/security policies. A failure on a first
 request can leave its conversation identity uncertain; do not replay it.
 
+### Eve C14 organizational chat diagnostics
+
+The C14 Windows test gateway generates a *local* 12-character diagnostic ID for
+each request and appends that ID to errors shown in Eve. It writes a bounded
+metadata-only JSON-lines log to:
+
+`%APPDATA%\ParadigmEve\copilot-gateway\session\diagnostics\gateway-c14.jsonl`
+
+Actual location is the gateway's `COPILOT_SESSION_DIR/diagnostics/gateway-c14.jsonl`.
+View the last 40 events on that computer using PowerShell:
+
+```powershell
+$log = Join-Path $env:APPDATA 'ParadigmEve\copilot-gateway\session\diagnostics\gateway-c14.jsonl'
+if (Test-Path $log) { Get-Content $log -Tail 40 }
+```
+
+Events identify an isolated diagnostic ID, account class (consumer/work),
+new/existing conversation, request-ID shape, connection stage, and fallback
+decision. **Never** log content, Microsoft user/account/tenant IDs, cookies,
+tokens, prompt text, WebSocket URLs, or upstream error text. The log rotates
+when it reaches 512 KiB. Set `COPILOT_DEBUG_LOG=0` to disable it.
+
+Fallback policy: only a verified HTTP 401/403 when **opening** the socket
+allows *one* account-checked token refresh and retry. After chat transmission,
+timeout, partial reply, or unknown outcome, the log records `no_replay`; Eve
+must start a new chat. Enterprise requests never fall back to consumer routes
+or another Microsoft account. A local mocked protocol test does not prove
+Microsoft will accept the route; first live test must be an authorized,
+non-sensitive new chat.
+
 - **At sign-in:** `python -m copilot login` captures the chat token (valid ~8
   hours) and a refresh token into `session/token.json`.
 - **When the token expires:** it's renewed over plain HTTP with the refresh

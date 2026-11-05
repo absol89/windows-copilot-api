@@ -122,9 +122,8 @@ class CopilotClient:
         continues that conversation. Read ``.conversation_id`` on the returned
         stream (during/after iteration) to continue the chat later.
 
-        If the access token turns out to be rejected, it is refreshed and the
-        turn retried once. Recovery only happens before any text is emitted, so
-        output is never duplicated.
+        Token refresh can retry once only after a proven rejection before
+        WebSocket connection; post-send errors are never replayed.
         """
         return ChatStream(
             self._stream_with_recovery(prompt, conversation_id, kwargs),
@@ -132,21 +131,28 @@ class CopilotClient:
         )
 
     def _stream_with_recovery(self, prompt, conversation_id, kwargs):
-        """Drive the turn; on a rejected token, refresh it and retry once."""
+        """Drive one turn; refresh/retry only after a verified pre-send 401/403."""
+        from .diagnostics import diagnostic_event, new_diagnostic_id
         options = dict(kwargs)
+        diagnostic_id = options.pop("diagnostic_id", None) or new_diagnostic_id()
         expected_account = options.pop("expected_account_fingerprint", None)
         spec = resolve_model(options.pop("model", None))
         for attempt in range(2):
+            attempt_label = "first" if attempt == 0 else "one_preconnect_refresh"
             auth = self._fresh_auth(force=attempt > 0)
             if expected_account is not None:
                 from .capabilities import account_fingerprint
                 if account_fingerprint(auth) != expected_account:
+                    diagnostic_event(diagnostic_id, "auth_rejected", reason="account_changed",
+                                     fallback="none", outcome="blocked", stage="preflight")
                     raise RuntimeError(
                         "COPILOT_ACCOUNT_CHANGED: the signed-in account no longer matches "
                         "the account for this Eve conversation. Start a new Eve chat."
                     )
             tenant = auth.get("tenant")
             if not tenant:
+                diagnostic_event(diagnostic_id, "auth_rejected", reason="tenant_missing",
+                                 fallback="manual_sign_in", outcome="blocked", stage="preflight")
                 raise RuntimeError(
                     "Copilot gateway cannot verify the signed-in account's tenant. "
                     "Sign in again before sending; no tenant is guessed."
@@ -154,10 +160,16 @@ class CopilotClient:
             if tenant != MSA_TENANT and not (
                 auth.get("scenario") and auth.get("license_type")
             ):
+                diagnostic_event(diagnostic_id, "auth_rejected", reason="route_missing",
+                                 fallback="manual_sign_in", outcome="blocked", stage="preflight")
                 raise RuntimeError(
                     "Copilot work-account license/scenario was not observed during sign-in. "
                     "Re-discover the account before sending; the consumer-Free route is not used."
                 )
+            diagnostic_event(diagnostic_id, "auth_checked", stage="preflight",
+                             account="consumer" if tenant == MSA_TENANT else "organization",
+                             attempt=attempt_label,
+                             conversation="new" if conversation_id is None else "existing")
             kw = dict(
                 stream=True,
                 proxy=self._proxy,
@@ -169,6 +181,7 @@ class CopilotClient:
                 agent_host=auth.get("agent_host"),
                 product=auth.get("product"),
                 tone=spec.tone,
+                diagnostic_id=diagnostic_id,
                 **options,
             )
             if conversation_id is None:
@@ -183,10 +196,19 @@ class CopilotClient:
                         produced = True
                     yield item
                 return
-            except AuthExpired:
-                if produced or attempt:
+            except AuthExpired as exc:
+                if produced or attempt or not exc.retry_safe:
+                    diagnostic_event(diagnostic_id, "fallback_decision", fallback="no_replay",
+                                     reason="hub_auth_rejected_after_send", outcome="blocked",
+                                     stage="response")
                     raise
-                _status("Access token rejected — refreshing it and retrying...")
+                diagnostic_event(diagnostic_id, "fallback_decision", fallback="refresh_token_pre_send",
+                                 reason="http_rejected_pre_send", stage="preconnect")
+                _status("Connection rejected before chat was sent — refreshing the token once...")
+            except Exception:
+                diagnostic_event(diagnostic_id, "fallback_decision", fallback="no_replay",
+                                 reason="upstream_rejected", outcome="blocked", stage="response")
+                raise
 
     def chat(
         self,

@@ -1,5 +1,6 @@
 """FastAPI app wiring Copilot onto the OpenAI Chat Completions API."""
 
+import os
 import threading
 import time
 
@@ -17,6 +18,8 @@ from copilot.capabilities import (
     save_discovered_models,
 )
 from copilot.driver import ClearanceRequired
+from copilot.driver import AuthExpired
+from copilot.diagnostics import diagnostic_event, new_diagnostic_id
 from copilot.protocol import MSA_TENANT
 
 from .config import MODEL_NAME, RATE_LIMIT_BURST, RATE_LIMIT_RPM
@@ -40,6 +43,22 @@ _CLEARANCE_HELP = (
     "Copilot asked for human verification before answering. Open copilot.com in "
     "your browser, pass the check, then retry (or run `python -m copilot login`)."
 )
+
+
+def _safe_upstream_message(exc: Exception) -> str:
+    """Never reflect a raw transport URL/token or company message in an error."""
+    if isinstance(exc, ClearanceRequired):
+        return _CLEARANCE_HELP
+    if isinstance(exc, AuthExpired):
+        return "COPILOT_AUTH_REJECTED: verify the Microsoft account; no post-send retry."
+    value = str(exc)
+    if value.startswith("COPILOT_ACCOUNT_CHANGED:"):
+        return "COPILOT_ACCOUNT_CHANGED: start a new Eve Copilot chat under the intended account."
+    if value.startswith("COPILOT_STREAM_INCOMPLETE:"):
+        return "COPILOT_STREAM_INCOMPLETE: upstream turn has no verified completion; do not replay."
+    if value.startswith("Copilot error:"):
+        return "COPILOT_UPSTREAM_REJECTED: Microsoft rejected the chat request; do not replay."
+    return "COPILOT_UPSTREAM_FAILED: result uncertain; inspect local gateway diagnostic."
 
 # Self-imposed rate limit on top of the concurrency lock below: this caps
 # requests-per-minute, the lock caps requests-in-flight. See server/ratelimit.py.
@@ -73,7 +92,8 @@ def _rate_limited_response():
 _upstream_lock = threading.Lock()
 
 
-def _stream(prompt: str, model: str, conversation_id=None, expected_account_fingerprint=None):
+def _stream(prompt: str, model: str, conversation_id=None, expected_account_fingerprint=None,
+            diagnostic_id=None):
     """Yield OpenAI ``chat.completion.chunk`` SSE events for ``prompt``.
 
     ``conversation_id`` continues an existing Copilot thread; ``None`` starts a
@@ -81,11 +101,15 @@ def _stream(prompt: str, model: str, conversation_id=None, expected_account_fing
     """
     cid = new_id()
     created = int(time.time())
+    diagnostic_id = diagnostic_id or new_diagnostic_id()
+    diagnostic_event(diagnostic_id, "http_request",
+                     conversation="existing" if conversation_id else "new")
     try:
         with _upstream_lock:  # one upstream chat at a time (released on disconnect)
             yield sse_event(stream_chunk(cid, created, model, {"role": "assistant"}))
             stream = client.stream(prompt, conversation_id=conversation_id, model=model,
-                                   expected_account_fingerprint=expected_account_fingerprint)
+                                   expected_account_fingerprint=expected_account_fingerprint,
+                                   diagnostic_id=diagnostic_id)
             for piece in stream:
                 if isinstance(piece, str) and piece:
                     yield sse_event(stream_chunk(cid, created, model, {"content": piece}))
@@ -97,13 +121,16 @@ def _stream(prompt: str, model: str, conversation_id=None, expected_account_fing
                     conversation_id=stream.conversation_id,
                 )
             )
+            diagnostic_event(diagnostic_id, "http_result", outcome="success")
     except ClearanceRequired:
+        diagnostic_event(diagnostic_id, "http_result", outcome="failed")
         yield sse_event(
-            stream_chunk(cid, created, model, {"content": f"\n[error: {_CLEARANCE_HELP}]"}, finish="error")
+            stream_chunk(cid, created, model, {"content": f"\n[error: {_CLEARANCE_HELP}; diagnostic {diagnostic_id}]"}, finish="error")
         )
     except Exception as exc:  # surface errors to the client instead of hanging
+        diagnostic_event(diagnostic_id, "http_result", outcome="failed")
         yield sse_event(
-            stream_chunk(cid, created, model, {"content": f"\n[error: {exc}]"}, finish="error")
+            stream_chunk(cid, created, model, {"content": f"\n[error: {_safe_upstream_message(exc)}; diagnostic {diagnostic_id}]"}, finish="error")
         )
     yield "data: [DONE]\n\n"
 
@@ -137,6 +164,8 @@ def _account_capabilities():
         auth["expires_at"] > time.time()
     )
     return {
+        "gateway_build": "c14",
+        "diagnostics_enabled": os.environ.get("COPILOT_DEBUG_LOG", "1") != "0",
         "authenticated": cached,
         "auth_status": "cached" if cached else "sign_in_required",
         "account_type": account_type,
@@ -200,20 +229,29 @@ def chat_completions(req: ChatCompletionRequest):
             _stream(prompt, model, req.conversation_id, req.expected_account_fingerprint), media_type="text/event-stream"
         )
 
+    diagnostic_id = new_diagnostic_id()
+    diagnostic_event(diagnostic_id, "http_request",
+                     conversation="existing" if req.conversation_id else "new")
     try:
         with _upstream_lock:  # serialize: one upstream chat at a time
             reply = client.chat(prompt, conversation_id=req.conversation_id, model=model,
-                                expected_account_fingerprint=req.expected_account_fingerprint)
+                                expected_account_fingerprint=req.expected_account_fingerprint,
+                                diagnostic_id=diagnostic_id)
     except ClearanceRequired:
+        diagnostic_event(diagnostic_id, "http_result", outcome="failed")
         return JSONResponse(
             status_code=503,
-            content={"error": {"message": _CLEARANCE_HELP, "type": "clearance_required"}},
+            content={"error": {"message": _CLEARANCE_HELP + " Diagnostic " + diagnostic_id,
+                               "diagnostic_id": diagnostic_id, "type": "clearance_required"}},
         )
     except Exception as exc:
+        diagnostic_event(diagnostic_id, "http_result", outcome="failed")
         return JSONResponse(
             status_code=502,
-            content={"error": {"message": str(exc), "type": "upstream_error"}},
+            content={"error": {"message": _safe_upstream_message(exc) + " [gateway diagnostic " + diagnostic_id + "]",
+                               "diagnostic_id": diagnostic_id, "type": "upstream_error"}},
         )
+    diagnostic_event(diagnostic_id, "http_result", outcome="success")
     return completion_response(reply.text, model, reply.conversation_id)
 
 

@@ -1,6 +1,7 @@
 """Tests for server startup configuration."""
 
 import os
+import json
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -31,9 +32,39 @@ class ServerStartupTests(unittest.TestCase):
                 model="copilot", messages=[ChatMessage(role="user", content="Continue")],
                 conversation_id=ms_id, expected_account_fingerprint=account
             ))
-        send.assert_called_once_with("Continue", conversation_id=ms_id, model="copilot",
-                                    expected_account_fingerprint=account)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args, ("Continue",))
+        self.assertEqual(send.call_args.kwargs["conversation_id"], ms_id)
+        self.assertEqual(send.call_args.kwargs["model"], "copilot")
+        self.assertEqual(send.call_args.kwargs["expected_account_fingerprint"], account)
+        self.assertRegex(send.call_args.kwargs["diagnostic_id"], r"^[a-f0-9]{12}$")
         self.assertEqual(response["conversation_id"], ms_id)
+
+    def test_c14_gateway_health_and_safe_error_trace_without_token_leaks(self):
+        from server.api import health
+        with patch("server.api.read_cached_auth", return_value={
+            "tenant": "work-tenant", "oid": "oid-secret", "access_token": "secret",
+            "expires_at": 99999999999,
+            "scenario": "OfficeWebIncludedCopilot", "license_type": "Starter",
+        }):
+            result = health()
+        self.assertEqual(result["gateway_build"], "c14")
+        self.assertTrue(result["diagnostics_enabled"])
+        self.assertNotIn("oid-secret", json.dumps(result))
+
+        with patch("server.api._rate_limited_response", return_value=None), \
+             patch("server.api.client.chat", side_effect=RuntimeError(
+                 "https://substrate.office.com/?access_token=TOP_SECRET_TOKEN"
+             )):
+            response = chat_completions(ChatCompletionRequest(
+                model="copilot", messages=[ChatMessage(role="user", content="private input")]
+            ))
+        self.assertEqual(response.status_code, 502)
+        payload = json.loads(response.body)["error"]
+        self.assertRegex(payload["diagnostic_id"], r"^[a-f0-9]{12}$")
+        self.assertIn(payload["diagnostic_id"], payload["message"])
+        self.assertIn("COPILOT_UPSTREAM_FAILED", payload["message"])
+        self.assertNotIn("TOP_SECRET_TOKEN", json.dumps(payload))
     @patch("uvicorn.run")
     @patch("copilot.auth.load_auth")
     def test_uses_default_address(self, _load_auth, run):
