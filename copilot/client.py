@@ -134,9 +134,17 @@ class CopilotClient:
     def _stream_with_recovery(self, prompt, conversation_id, kwargs):
         """Drive the turn; on a rejected token, refresh it and retry once."""
         options = dict(kwargs)
+        expected_account = options.pop("expected_account_fingerprint", None)
         spec = resolve_model(options.pop("model", None))
         for attempt in range(2):
             auth = self._fresh_auth(force=attempt > 0)
+            if expected_account is not None:
+                from .capabilities import account_fingerprint
+                if account_fingerprint(auth) != expected_account:
+                    raise RuntimeError(
+                        "COPILOT_ACCOUNT_CHANGED: the signed-in account no longer matches "
+                        "the account for this Eve conversation. Start a new Eve chat."
+                    )
             tenant = auth.get("tenant")
             if not tenant:
                 raise RuntimeError(

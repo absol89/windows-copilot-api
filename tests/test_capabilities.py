@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from copilot.auth import auth_from_token_response
 from copilot.capabilities import (
+    account_fingerprint,
     available_models,
     resolve_model,
     save_discovered_models,
@@ -113,6 +114,34 @@ class CapabilityTests(unittest.TestCase):
         self.assertEqual(calls[0]["tenant"], MSA_TENANT)
         self.assertEqual(calls[0]["tone"], "Gpt_5_5_Reasoning")
         self.assertNotIn("browser", calls[0])
+
+    def test_upstream_id_requires_same_verified_account_before_any_driver_request(self):
+        client = CopilotClient(interactive_clear=False)
+        auth = { "access_token": "opaque-token", "oid": "person-a", "tenant": MSA_TENANT }
+        calls = []
+        def driver(_prompt, **kwargs):
+            calls.append(kwargs)
+            yield "OK"
+        account = account_fingerprint(auth)
+        with patch.object(client, "_fresh_auth", return_value=auth), \
+             patch.object(client._driver, "create_completion", side_effect=driver):
+            self.assertEqual(list(client.stream(
+                "Continue", model="copilot",
+                conversation_id="dddddddd-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                expected_account_fingerprint=account
+            )), ["OK"])
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["conversation_id"], "dddddddd-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        with patch.object(client, "_fresh_auth", return_value={
+            "access_token": "opaque-token-b", "oid": "person-b", "tenant": MSA_TENANT
+        }), patch.object(client._driver, "create_completion", side_effect=driver):
+            with self.assertRaisesRegex(RuntimeError, "COPILOT_ACCOUNT_CHANGED"):
+                list(client.stream(
+                    "Continue", model="copilot",
+                    conversation_id="dddddddd-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                    expected_account_fingerprint=account
+                ))
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from copilot import CopilotClient
 from copilot.auth import read_cached_auth
 from copilot.capabilities import (
+    account_fingerprint,
     available_models,
     discovery_complete,
     model_payload,
@@ -72,7 +73,7 @@ def _rate_limited_response():
 _upstream_lock = threading.Lock()
 
 
-def _stream(prompt: str, model: str, conversation_id=None):
+def _stream(prompt: str, model: str, conversation_id=None, expected_account_fingerprint=None):
     """Yield OpenAI ``chat.completion.chunk`` SSE events for ``prompt``.
 
     ``conversation_id`` continues an existing Copilot thread; ``None`` starts a
@@ -83,7 +84,8 @@ def _stream(prompt: str, model: str, conversation_id=None):
     try:
         with _upstream_lock:  # one upstream chat at a time (released on disconnect)
             yield sse_event(stream_chunk(cid, created, model, {"role": "assistant"}))
-            stream = client.stream(prompt, conversation_id=conversation_id, model=model)
+            stream = client.stream(prompt, conversation_id=conversation_id, model=model,
+                                   expected_account_fingerprint=expected_account_fingerprint)
             for piece in stream:
                 if isinstance(piece, str) and piece:
                     yield sse_event(stream_chunk(cid, created, model, {"content": piece}))
@@ -138,6 +140,7 @@ def _account_capabilities():
         "authenticated": cached,
         "auth_status": "cached" if cached else "sign_in_required",
         "account_type": account_type,
+        "account_fingerprint": account_fingerprint(auth),
         "tenant": tenant,
         "license_type": auth.get("license_type"),
         "scenario": auth.get("scenario"),
@@ -194,12 +197,13 @@ def chat_completions(req: ChatCompletionRequest):
 
     if req.stream:
         return StreamingResponse(
-            _stream(prompt, model, req.conversation_id), media_type="text/event-stream"
+            _stream(prompt, model, req.conversation_id, req.expected_account_fingerprint), media_type="text/event-stream"
         )
 
     try:
         with _upstream_lock:  # serialize: one upstream chat at a time
-            reply = client.chat(prompt, conversation_id=req.conversation_id, model=model)
+            reply = client.chat(prompt, conversation_id=req.conversation_id, model=model,
+                                expected_account_fingerprint=req.expected_account_fingerprint)
     except ClearanceRequired:
         return JSONResponse(
             status_code=503,

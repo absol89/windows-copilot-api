@@ -60,6 +60,15 @@ challenges remain for the account holder to complete manually.
 
 The interface is unofficial and is not a Microsoft-supported Copilot API.
 
+**ParadigmEve C12 conversation continuity (local source development):** non-streaming
+and streaming `/v1/chat/completions` accept `conversation_id` to continue the
+same Microsoft conversation; the response includes that ID. The gateway also
+accepts `expected_account_fingerprint` (an opaque SHA-256 scope returned by
+`/health`) and refuses an account switch before submitting a request to
+Microsoft. No access token, OID or email is returned as account identity.
+The host must durably bind returned IDs to its own session and refuse ambiguous
+retries; the gateway does not infer a conversation from recent Chrome tabs.
+
 > **Unofficial project.** Not affiliated with or endorsed by Microsoft. It automates the consumer Copilot web experience for personal use, so use it responsibly and within Microsoft's terms.
 
 ---

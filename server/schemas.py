@@ -22,6 +22,9 @@ class ChatCompletionRequest(BaseModel):
     # to continue that thread; omit it to start a fresh conversation. Outside
     # OpenAI's schema, but standard clients can set it via extra_body.
     conversation_id: Optional[str] = None
+    # Eve binds resumed conversations to the exact signed-in account; do not
+    # accept an upstream id under a different token after a profile switch.
+    expected_account_fingerprint: Optional[str] = None
     # Any other OpenAI fields (temperature, max_tokens, ...) are accepted and
     # ignored — Copilot's consumer protocol doesn't expose those knobs.
 
