@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlparse
 
 from copilot.client import CopilotClient
 from copilot.diagnostics import diagnostic_event, new_diagnostic_id
-from copilot.driver import AuthExpired, Copilot
+from copilot.driver import AuthExpired, Copilot, _confirmed_preconnect_auth_rejection
 from copilot.protocol import MSA_TENANT, split_records
 from server.api import _safe_upstream_message
 
@@ -27,6 +27,16 @@ WORK_AUTH = {
 
 
 class C14DiagnosticsTests(unittest.TestCase):
+    def test_auth_retry_requires_explicit_handshake_status_not_token_digits(self):
+        self.assertTrue(_confirmed_preconnect_auth_rejection(
+            RuntimeError("WebSocket handshake HTTP response code: 401")))
+        self.assertTrue(_confirmed_preconnect_auth_rejection(
+            RuntimeError("server returned HTTP/1.1 403 Forbidden")))
+        self.assertFalse(_confirmed_preconnect_auth_rejection(
+            RuntimeError("socket failed https://host/?access_token=SECRET401TOKEN")))
+        self.assertFalse(_confirmed_preconnect_auth_rejection(
+            RuntimeError("close code 401 with unknown request outcome")))
+
     def test_diagnostics_metadata_only_even_with_malicious_values(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(
             os.environ, {"COPILOT_SESSION_DIR": temp, "COPILOT_DEBUG_LOG": "1"}

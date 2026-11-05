@@ -7,6 +7,7 @@ This is the low-level engine; most callers should use
 only used to sign in and, as a fallback, to mint a fresh token.
 """
 
+import re
 import time
 import uuid
 from http.cookiejar import CookieJar
@@ -29,6 +30,14 @@ from .protocol import (
 # and never returns on an idle socket, so we drive the fragment loop ourselves to
 # honour a deadline. CURL_SOCKET_BAD is libcurl's "no active socket" sentinel.
 _CURL_SOCKET_BAD = -1
+
+
+def _confirmed_preconnect_auth_rejection(error: Exception) -> bool:
+    """Only retry on a recognizable handshake HTTP status, never a token substring."""
+    return bool(re.search(
+        r"\b(?:HTTP(?:/[0-9.]+)?\s+|(?:status|response)\s*(?:code)?\s*[:=]\s*)(?:401|403)\b",
+        str(error), flags=re.IGNORECASE,
+    ))
 
 
 class ClearanceRequired(RuntimeError):
@@ -153,7 +162,7 @@ class Copilot(AbstractProvider):
             try:
                 wss = session.ws_connect(websocket_url)
             except CurlError as exc:
-                if "401" in str(exc) or "403" in str(exc):
+                if _confirmed_preconnect_auth_rejection(exc):
                     diagnostic_event(diagnostic_id, "upstream_failure", stage="preconnect",
                                      reason="http_rejected_pre_send", outcome="failed")
                     raise AuthExpired("Copilot rejected the access token before chat transmission.", retry_safe=True) from None
