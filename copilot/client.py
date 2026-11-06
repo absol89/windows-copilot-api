@@ -34,6 +34,10 @@ from .models import Conversation, ImageResponse
 from .protocol import MSA_TENANT
 
 
+class PreflightRefused(RuntimeError):
+    """Refused before the request could leave this process; safe to send again."""
+
+
 def _status(msg: str) -> None:
     """Emit a recovery/progress line to stderr.
 
@@ -145,7 +149,7 @@ class CopilotClient:
                 if account_fingerprint(auth) != expected_account:
                     diagnostic_event(diagnostic_id, "auth_rejected", reason="account_changed",
                                      fallback="none", outcome="blocked", stage="preflight")
-                    raise RuntimeError(
+                    raise PreflightRefused(
                         "COPILOT_ACCOUNT_CHANGED: the signed-in account no longer matches "
                         "the account for this Eve conversation. Start a new Eve chat."
                     )
@@ -153,7 +157,7 @@ class CopilotClient:
             if not tenant:
                 diagnostic_event(diagnostic_id, "auth_rejected", reason="tenant_missing",
                                  fallback="manual_sign_in", outcome="blocked", stage="preflight")
-                raise RuntimeError(
+                raise PreflightRefused(
                     "Copilot gateway cannot verify the signed-in account's tenant. "
                     "Sign in again before sending; no tenant is guessed."
                 )
@@ -162,9 +166,21 @@ class CopilotClient:
             ):
                 diagnostic_event(diagnostic_id, "auth_rejected", reason="route_missing",
                                  fallback="manual_sign_in", outcome="blocked", stage="preflight")
-                raise RuntimeError(
+                raise PreflightRefused(
                     "Copilot work-account license/scenario was not observed during sign-in. "
                     "Re-discover the account before sending; the consumer-Free route is not used."
+                )
+            # A named model's paid route is not evidence about this work account: only
+            # what sign-in observed is. A consumer account has no observed route to override.
+            if tenant != MSA_TENANT and (
+                (spec.license_type and spec.license_type != auth.get("license_type"))
+                or (spec.scenario and spec.scenario != auth.get("scenario"))
+            ):
+                diagnostic_event(diagnostic_id, "auth_rejected", reason="model_route_unverified",
+                                 fallback="none", outcome="blocked", stage="preflight")
+                raise PreflightRefused(
+                    "COPILOT_MODEL_ROUTE_UNVERIFIED: this model needs a Copilot license this work "
+                    "account was not observed to have. Choose Auto or another model."
                 )
             diagnostic_event(diagnostic_id, "auth_checked", stage="preflight",
                              account="consumer" if tenant == MSA_TENANT else "organization",

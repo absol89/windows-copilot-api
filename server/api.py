@@ -17,11 +17,13 @@ from copilot.capabilities import (
     resolve_model,
     save_discovered_models,
 )
+from copilot.client import PreflightRefused
 from copilot.driver import ClearanceRequired
 from copilot.driver import AuthExpired
 from copilot.diagnostics import diagnostic_event, new_diagnostic_id
 from copilot.protocol import MSA_TENANT
 
+from .auth import GatewayAuthMiddleware
 from .config import MODEL_NAME, RATE_LIMIT_BURST, RATE_LIMIT_RPM
 from .openai_format import (
     completion_response,
@@ -34,6 +36,7 @@ from .ratelimit import TokenBucket
 from .schemas import ChatCompletionRequest, ModelDiscoveryRequest
 
 app = FastAPI(title="Copilot OpenAI-compatible API", version="1.0.0")
+app.add_middleware(GatewayAuthMiddleware)
 # Server must never pop a visible browser mid-request: chat and token refresh
 # are plain HTTP, and if the session is gone entirely the request fails with a
 # message to run `python -m copilot login` out of band.
@@ -52,8 +55,8 @@ def _safe_upstream_message(exc: Exception) -> str:
     if isinstance(exc, AuthExpired):
         return "COPILOT_AUTH_REJECTED: verify the Microsoft account; no post-send retry."
     value = str(exc)
-    if value.startswith("COPILOT_ACCOUNT_CHANGED:"):
-        return "COPILOT_ACCOUNT_CHANGED: start a new Eve Copilot chat under the intended account."
+    if isinstance(exc, PreflightRefused):
+        return value
     if value.startswith("COPILOT_STREAM_INCOMPLETE:"):
         return "COPILOT_STREAM_INCOMPLETE: upstream turn has no verified completion; do not replay."
     if value.startswith("Copilot error:"):
@@ -164,7 +167,7 @@ def _account_capabilities():
         auth["expires_at"] > time.time()
     )
     return {
-        "gateway_build": "c14",
+        "gateway_build": "c16",
         "diagnostics_enabled": os.environ.get("COPILOT_DEBUG_LOG", "1") != "0",
         "authenticated": cached,
         "auth_status": "cached" if cached else "sign_in_required",
@@ -243,6 +246,14 @@ def chat_completions(req: ChatCompletionRequest):
             status_code=503,
             content={"error": {"message": _CLEARANCE_HELP + " Diagnostic " + diagnostic_id,
                                "diagnostic_id": diagnostic_id, "type": "clearance_required"}},
+        )
+    except PreflightRefused as exc:
+        # Nothing went upstream, so unlike a 502 the caller may safely send this turn again.
+        diagnostic_event(diagnostic_id, "http_result", outcome="failed")
+        return JSONResponse(
+            status_code=409,
+            content={"error": {"message": _safe_upstream_message(exc) + " [gateway diagnostic " + diagnostic_id + "]",
+                               "diagnostic_id": diagnostic_id, "type": "preflight_refused"}},
         )
     except Exception as exc:
         diagnostic_event(diagnostic_id, "http_result", outcome="failed")

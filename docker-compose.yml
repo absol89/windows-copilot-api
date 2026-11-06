@@ -8,6 +8,8 @@ services:
       # Bind inside the container; the host port is set under `ports` above.
       HOST: "0.0.0.0"
       PORT: "8000"
+      # Required: see server/auth.py.
+      COPILOT_GATEWAY_KEY: "${COPILOT_GATEWAY_KEY:?set a key of at least 32 characters}"
       # Self-imposed rate limit (see server/config.py). Tune to your account.
       RATE_LIMIT_RPM: "12"
       RATE_LIMIT_BURST: "4"

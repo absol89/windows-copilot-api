@@ -34,6 +34,14 @@ def app(host=None, port=None) -> None:
 
     from copilot.auth import load_auth
 
+    from .auth import KEY_ENV, load_key_from_environment
+
+    if not load_key_from_environment():
+        raise SystemExit(
+            f"{KEY_ENV} is required: this server acts as the signed-in account, so it answers "
+            "only the program that started it. Eve sets it when it launches the gateway."
+        )
+
     if host is None:
         host = os.environ.get("HOST", "127.0.0.1")
     if port is None:

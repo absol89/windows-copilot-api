@@ -12,6 +12,11 @@ from server.schemas import ChatCompletionRequest, ChatMessage
 
 
 class ServerStartupTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.dict(os.environ, {"COPILOT_GATEWAY_KEY": "k" * 64})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_health_account_fingerprint_is_opaque_and_account_specific(self):
         from copilot.capabilities import account_fingerprint
         auth = { "tenant": "tenant-a", "oid": "person-a", "access_token": "SECRET", "expires_at": 99999999999 }
@@ -40,6 +45,15 @@ class ServerStartupTests(unittest.TestCase):
         self.assertRegex(send.call_args.kwargs["diagnostic_id"], r"^[a-f0-9]{12}$")
         self.assertEqual(response["conversation_id"], ms_id)
 
+    def test_preflight_refusal_is_409_and_never_reported_as_uncertain(self):
+        from copilot.client import PreflightRefused
+        with patch("server.api._rate_limited_response", return_value=None),              patch("server.api.client.chat", side_effect=PreflightRefused("COPILOT_MODEL_ROUTE_UNVERIFIED: choose Auto")):
+            response = chat_completions(ChatCompletionRequest(
+                model="copilot", messages=[ChatMessage(role="user", content="x")]
+            ))
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("COPILOT_MODEL_ROUTE_UNVERIFIED", json.loads(response.body)["error"]["message"])
+
     def test_c14_gateway_health_and_safe_error_trace_without_token_leaks(self):
         from server.api import health
         with patch("server.api.read_cached_auth", return_value={
@@ -48,7 +62,7 @@ class ServerStartupTests(unittest.TestCase):
             "scenario": "OfficeWebIncludedCopilot", "license_type": "Starter",
         }):
             result = health()
-        self.assertEqual(result["gateway_build"], "c14")
+        self.assertEqual(result["gateway_build"], "c16")
         self.assertTrue(result["diagnostics_enabled"])
         self.assertNotIn("oid-secret", json.dumps(result))
 
@@ -68,7 +82,7 @@ class ServerStartupTests(unittest.TestCase):
     @patch("uvicorn.run")
     @patch("copilot.auth.load_auth")
     def test_uses_default_address(self, _load_auth, run):
-        with patch.dict(os.environ, {}, clear=True):
+        with patch.dict(os.environ, {"COPILOT_GATEWAY_KEY": "k" * 64}, clear=True):
             app()
 
         self.assertEqual(run.call_args.kwargs["host"], "127.0.0.1")
@@ -77,7 +91,7 @@ class ServerStartupTests(unittest.TestCase):
     @patch("uvicorn.run")
     @patch("copilot.auth.load_auth")
     def test_uses_address_from_environment(self, _load_auth, run):
-        with patch.dict(os.environ, {"HOST": "0.0.0.0", "PORT": "8080"}, clear=True):
+        with patch.dict(os.environ, {"COPILOT_GATEWAY_KEY": "k" * 64, "HOST": "0.0.0.0", "PORT": "8080"}, clear=True):
             app()
 
         self.assertEqual(run.call_args.kwargs["host"], "0.0.0.0")
@@ -86,7 +100,7 @@ class ServerStartupTests(unittest.TestCase):
     @patch("uvicorn.run")
     @patch("copilot.auth.load_auth")
     def test_explicit_address_takes_precedence(self, _load_auth, run):
-        with patch.dict(os.environ, {"HOST": "0.0.0.0", "PORT": "8080"}, clear=True):
+        with patch.dict(os.environ, {"COPILOT_GATEWAY_KEY": "k" * 64, "HOST": "0.0.0.0", "PORT": "8080"}, clear=True):
             app(host="localhost", port=0)
 
         self.assertEqual(run.call_args.kwargs["host"], "localhost")

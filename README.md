@@ -256,7 +256,9 @@ license/scenario metadata when the web client exposes it. Consumer accounts
 therefore keep the MSA route, while organization accounts can preserve their
 own tenant routing instead of inheriting the consumer-Free defaults.
 
-> Change the address with env vars: `HOST=0.0.0.0 PORT=8080 python app.py`, or run `uvicorn server.api:app --host 0.0.0.0 --port 8080`.
+> Change the address with env vars: `HOST=0.0.0.0 PORT=8080 python app.py`.
+>
+> The server requires `COPILOT_GATEWAY_KEY` (32+ characters) and answers only requests signed with it, as specified in [server/auth.py](server/auth.py). Plain OpenAI clients cannot call it directly; Eve generates this key and sets it when it launches the gateway.
 
 👉 More: [examples/04_server_http.py](examples/04_server_http.py), [05_server_stream.py](examples/05_server_stream.py), [06_server_openai_sdk.py](examples/06_server_openai_sdk.py)
 

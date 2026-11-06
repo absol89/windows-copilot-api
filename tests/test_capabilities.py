@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from copilot.auth import auth_from_token_response
+from copilot.capabilities import MODEL_CATALOG
 from copilot.capabilities import (
     account_fingerprint,
     available_models,
@@ -157,6 +158,30 @@ class CapabilityTests(unittest.TestCase):
         }):
             with self.assertRaisesRegex(RuntimeError, "consumer-Free route is not used"):
                 list(client.stream("Hello", model="copilot"))
+
+    def test_work_account_named_model_cannot_override_its_observed_route(self):
+        client = CopilotClient(interactive_clear=False)
+        calls = []
+        def driver(_prompt, **kwargs):
+            calls.append(kwargs)
+            yield "ok"
+        auth = {
+            "access_token": "opaque-token", "oid": "work-account", "tenant": "work-tenant",
+            "license_type": "Starter", "scenario": "OfficeWebIncludedCopilot",
+        }
+        spec = MODEL_CATALOG["gpt-6-think-deeper"]
+        with patch.object(client, "_fresh_auth", return_value=auth),              patch.object(client._driver, "create_completion", side_effect=driver),              patch("copilot.client.resolve_model", return_value=spec):
+            with self.assertRaisesRegex(RuntimeError, "COPILOT_MODEL_ROUTE_UNVERIFIED"):
+                list(client.stream("Hello", model=spec.id))
+            self.assertEqual(calls, [])
+            # Auto keeps exactly the observed route.
+            with patch("copilot.client.resolve_model", return_value=MODEL_CATALOG["copilot"]):
+                list(client.stream("Hello", model="copilot"))
+            self.assertEqual((calls[0]["license_type"], calls[0]["scenario"]), ("Starter", "OfficeWebIncludedCopilot"))
+            # Evidence of the paid route lets the named model through.
+            auth.update(license_type="Premium", scenario="OfficeWebPaidCopilot")
+            list(client.stream("Hello", model=spec.id))
+            self.assertEqual(calls[1]["license_type"], "Premium")
 
     def test_consumer_auto_uses_exact_account_tenant_and_model_tone(self):
         client = CopilotClient(interactive_clear=False)
