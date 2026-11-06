@@ -78,7 +78,7 @@ class GatewayAuthTests(unittest.TestCase):
         with patch("server.api.read_cached_auth", return_value={}):
             status, headers, payload, nonce = request(key_nonce="n6")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(payload)["gateway_build"], "c16")
+        self.assertEqual(json.loads(payload)["gateway_build"], "c17")
         self.assertEqual(headers[b"x-eve-gateway-proof"].decode(), auth.response_proof(nonce, 200, payload))
 
     def test_a_gateway_without_a_key_refuses_everything(self):

@@ -43,8 +43,10 @@ app.add_middleware(GatewayAuthMiddleware)
 client = CopilotClient(interactive_clear=False)
 
 _CLEARANCE_HELP = (
-    "Copilot asked for human verification before answering. Open copilot.com in "
-    "your browser, pass the check, then retry (or run `python -m copilot login`)."
+    "Copilot needs human verification. In ParadigmEve, explicitly choose "
+    "'Sign in to Copilot in Edge' to use the gateway's private Edge profile, "
+    "complete Microsoft's check yourself, and then retry. A normal browser "
+    "Copilot tab does not authorize this gateway."
 )
 
 
@@ -167,7 +169,7 @@ def _account_capabilities():
         auth["expires_at"] > time.time()
     )
     return {
-        "gateway_build": "c16",
+        "gateway_build": "c17",
         "diagnostics_enabled": os.environ.get("COPILOT_DEBUG_LOG", "1") != "0",
         "authenticated": cached,
         "auth_status": "cached" if cached else "sign_in_required",

@@ -25,7 +25,8 @@ class BrowserLaunchTests(unittest.TestCase):
         self.assertEqual(kwargs["channel"], "msedge")
         self.assertFalse(kwargs["headless"])
         self.assertIs(kwargs["chromium_sandbox"], True)
-        self.assertNotIn("--no-sandbox", kwargs["args"])
+        self.assertNotIn("args", kwargs)
+        self.assertNotIn("ignore_default_args", kwargs)
 
 
 if __name__ == "__main__":
