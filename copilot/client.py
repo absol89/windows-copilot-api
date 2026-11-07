@@ -144,6 +144,10 @@ class CopilotClient:
         for attempt in range(2):
             attempt_label = "first" if attempt == 0 else "one_preconnect_refresh"
             auth = self._fresh_auth(force=attempt > 0)
+            diagnostic_event(diagnostic_id, "auth_shape", stage="preflight",
+                             access_token=auth.get("access_token"), oid=auth.get("oid"),
+                             tenant_id=auth.get("tenant"),
+                             conversation_id=conversation_id)
             if expected_account is not None:
                 from .capabilities import account_fingerprint
                 if account_fingerprint(auth) != expected_account:

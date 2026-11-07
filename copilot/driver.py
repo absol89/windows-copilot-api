@@ -21,6 +21,7 @@ from curl_cffi.requests import CurlWsFlag, Session
 
 from .models import AbstractProvider, Conversation, ImageType
 from .diagnostics import diagnostic_event, new_diagnostic_id
+from .diagnostics import content_digest
 from .protocol import (
     CHATHUB_URL, HANDSHAKE, HUB_PARAMS, MSA_TENANT, PING, VARIANTS,
     TurnParser, chat_frame, chat_origin, encode, split_records,
@@ -112,6 +113,7 @@ class Copilot(AbstractProvider):
         if not tenant:
             raise ValueError("Verified Copilot tenant is required; no consumer fallback.")
 
+        requested_conversation_id = conversation_id
         start_of_session = conversation_id is None
         if start_of_session:
             conversation_id = str(uuid.uuid4())
@@ -131,6 +133,12 @@ class Copilot(AbstractProvider):
             route="consumer" if tenant == MSA_TENANT else "organization",
             conversation="new" if start_of_session else "existing",
             request_shape="independent_uuid" if tenant == MSA_TENANT else "joined_uuid",
+            conversation_id=conversation_id, requested_conversation_id=requested_conversation_id,
+            request_id=request_id,
+            client_session_id=session_id, tenant_id=tenant, oid=oid,
+            access_token=access_token,
+            license_type=license_type, scenario=scenario,
+            agent_host=agent_host, product=product,
         )
         hub_params = dict(HUB_PARAMS)
         if tenant != MSA_TENANT:
@@ -173,12 +181,25 @@ class Copilot(AbstractProvider):
             try:
                 wss.send(HANDSHAKE, CurlWsFlag.TEXT)
                 wss.send(PING, CurlWsFlag.TEXT)
-                wss.send(encode(chat_frame(
-                    prompt, request_id, session_id, start_of_session, tone=tone
-                )), CurlWsFlag.TEXT)
-                diagnostic_event(diagnostic_id, "chat_sent", stage="sent")
-                yield from self._read_stream(wss, timeout)
-                diagnostic_event(diagnostic_id, "upstream_complete", stage="complete", outcome="success")
+                frame = chat_frame(prompt, request_id, session_id, start_of_session, tone=tone)
+                frame_bytes = encode(frame)
+                diagnostic_event(
+                    diagnostic_id, "outbound_frame", request_id=request_id,
+                    client_session_id=session_id, conversation_id=conversation_id,
+                    requested_conversation_id=requested_conversation_id,
+                    wire_conversation_id=frame["arguments"][0].get("conversationId"),
+                    access_token=access_token, prompt_chars=len(prompt),
+                    prompt_sha256=content_digest(prompt), frame_sha256=content_digest(frame_bytes.decode("utf-8")),
+                    frame_type=frame["type"], frame_target=frame["target"],
+                    start_of_session=start_of_session, tone=tone,
+                    source=frame["arguments"][0]["source"],
+                    locale=frame["arguments"][0]["message"]["locale"],
+                )
+                wss.send(frame_bytes, CurlWsFlag.TEXT)
+                diagnostic_event(diagnostic_id, "chat_sent", stage="sent", conversation_id=conversation_id)
+                upstream_id = yield from self._read_stream(wss, timeout, diagnostic_id=diagnostic_id)
+                diagnostic_event(diagnostic_id, "upstream_complete", stage="complete", outcome="success",
+                                 conversation_id=conversation_id, upstream_conversation_id=upstream_id)
             except Exception as exc:
                 reason = (
                     "human_verification" if isinstance(exc, ClearanceRequired)
@@ -190,10 +211,10 @@ class Copilot(AbstractProvider):
                     else "socket_failure"
                 )
                 diagnostic_event(diagnostic_id, "upstream_failure", stage="response",
-                                 reason=reason, outcome="unknown")
+                                 reason=reason, outcome="unknown", upstream_conversation_id=None)
                 raise
 
-    def _read_stream(self, wss, timeout: int, idle_timeout: int = 90):
+    def _read_stream(self, wss, timeout: int, idle_timeout: int = 90, diagnostic_id: str = None):
         """Consume hub records until the turn completes, yielding reply text.
 
         ``idle_timeout`` bounds how long we wait for the *next* frame, so a
@@ -202,6 +223,7 @@ class Copilot(AbstractProvider):
         parser = TurnParser()
         buffer = ""
         last_record = None
+        records_logged = 0
         overall_deadline = time.time() + timeout
         while not parser.done:
             idle_deadline = time.time() + idle_timeout
@@ -222,11 +244,30 @@ class Copilot(AbstractProvider):
                 last_record = record
                 for text in parser.feed(record):
                     yield text
+                if diagnostic_id and records_logged < 32:
+                    item = record.get("item") if isinstance(record.get("item"), dict) else {}
+                    safe_keys = {"type", "target", "arguments", "item", "error", "invocationId",
+                                 "conversationId", "result", "messages", "writeAtCursor"}
+                    diagnostic_event(
+                        diagnostic_id, "upstream_record",
+                        record_type=record.get("type") if type(record.get("type")) is int else 0,
+                        record_target=record.get("target") if record.get("target") == "update" else
+                            "none" if record.get("target") is None else "other",
+                        record_conversation_id=record.get("conversationId"),
+                        item_conversation_id=item.get("conversationId"),
+                        parser_conversation_id=parser.conversation_id,
+                        record_keys=",".join(sorted(safe_keys.intersection(record.keys()))),
+                        item_keys=",".join(sorted(safe_keys.intersection(item.keys()))),
+                        record_has_messages=bool(item.get("messages") or record.get("arguments")),
+                        parser_done=parser.done, parser_error=parser.error is not None,
+                    )
+                    records_logged += 1
                 if parser.error:
                     self._raise_error(parser.error)
 
         if not parser.done:
             raise RuntimeError("COPILOT_STREAM_INCOMPLETE: missing final upstream acknowledgement.")
+        return parser.conversation_id
 
     @staticmethod
     def _raise_error(error) -> None:

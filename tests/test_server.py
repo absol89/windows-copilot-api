@@ -62,7 +62,7 @@ class ServerStartupTests(unittest.TestCase):
             "scenario": "OfficeWebIncludedCopilot", "license_type": "Starter",
         }):
             result = health()
-        self.assertEqual(result["gateway_build"], "c17")
+        self.assertEqual(result["gateway_build"], "c18")
         self.assertTrue(result["diagnostics_enabled"])
         self.assertNotIn("oid-secret", json.dumps(result))
 

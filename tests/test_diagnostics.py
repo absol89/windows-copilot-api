@@ -1,4 +1,4 @@
-"""C14 offline protocol, privacy, and safe fallback acceptance tests."""
+"""Offline Copilot protocol, debug-trace privacy and safe fallback tests."""
 
 import json
 import os
@@ -52,17 +52,33 @@ class C14DiagnosticsTests(unittest.TestCase):
                 error="TOP_SECRET_COMPANY_DOCUMENT",
                 account="TOP_SECRET_OID",
             )
-            path = Path(temp) / "diagnostics" / "gateway-c14.jsonl"
+            path = Path(temp) / "diagnostics" / "gateway-debug.jsonl"
             content = path.read_text(encoding="utf-8")
             self.assertIn(identifier, content)
             self.assertEqual(json.loads(content)["fallback"], "no_replay")
             for secret in ("TOP_SECRET_ACCESS_TOKEN", "TOP_SECRET_COMPANY_DOCUMENT",
                            "TOP_SECRET_CONVERSATION_ID", "TOP_SECRET_OID"):
                 self.assertNotIn(secret, content)
-            self.assertNotIn("access_token", content)
-            self.assertNotIn("conversation_id", content)
+            self.assertEqual(json.loads(content)["access_token"], "[present: redacted]")
+            self.assertRegex(json.loads(content)["conversation_id"], r"^sha256:[a-f0-9]{16}$")
             self.assertNotIn("text", content)
             self.assertNotIn("error", content)
+
+    def test_null_and_absent_identifiers_and_secrets_are_distinct(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"COPILOT_SESSION_DIR": temp, "COPILOT_DEBUG_LOG": "1"}
+        ):
+            diagnostic_event(new_diagnostic_id(), "outbound_frame",
+                             conversation_id=None, request_id="", client_session_id="id",
+                             access_token=None, gateway_secret="", record_conversation_id=None)
+            obj = json.loads((Path(temp) / "diagnostics" / "gateway-debug.jsonl").read_text("utf-8"))
+            self.assertIsNone(obj["conversation_id"])
+            self.assertIsNone(obj["record_conversation_id"])
+            self.assertIsNone(obj["access_token"])
+            self.assertEqual(obj["request_id"], "[empty]")
+            self.assertEqual(obj["gateway_secret"], "[empty]")
+            self.assertRegex(obj["client_session_id"], r"^sha256:[a-f0-9]{16}$")
+            self.assertNotIn("oid", obj)
 
     def test_c14_debug_can_be_disabled(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(
@@ -101,7 +117,7 @@ class C14DiagnosticsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, patch.dict(
             os.environ, {"COPILOT_SESSION_DIR": temp, "COPILOT_DEBUG_LOG": "1"}
         ), patch("copilot.driver.Session", side_effect=FakeSession), patch.object(
-            Copilot, "_read_stream", side_effect=lambda *_: iter(["OK"])
+            Copilot, "_read_stream", side_effect=lambda *_, **_kw: iter(["OK"])
         ):
             driver = Copilot()
             for tenant in (WORK_AUTH["tenant"], MSA_TENANT):
@@ -111,8 +127,16 @@ class C14DiagnosticsTests(unittest.TestCase):
                     scenario="OfficeWebIncludedCopilot",
                 ))
                 self.assertEqual(result, ["OK"])
-            log_content = (Path(temp) / "diagnostics" / "gateway-c14.jsonl").read_text("utf-8")
+            log_content = (Path(temp) / "diagnostics" / "gateway-debug.jsonl").read_text("utf-8")
             self.assertNotIn("TOP_SECRET", log_content)
+            entries = [json.loads(row) for row in log_content.splitlines()]
+            outbound = [row for row in entries if row["event"] == "outbound_frame"]
+            self.assertEqual(len(outbound), 2)
+            self.assertRegex(outbound[0]["conversation_id"], r"^sha256:[a-f0-9]{16}$")
+            self.assertIsNone(outbound[0]["requested_conversation_id"])
+            self.assertIsNone(outbound[0]["wire_conversation_id"])
+            self.assertEqual(outbound[0]["access_token"], "[present: redacted]")
+            self.assertEqual(len(outbound[0]["prompt_sha256"]), 64)
 
         work = observations[0]
         self.assertEqual(work.origin, "https://copilot.cloud.microsoft")
@@ -149,7 +173,7 @@ class C14DiagnosticsTests(unittest.TestCase):
         ):
             with self.assertRaises(AuthExpired):
                 list(client.stream("SECRET_USER_PROMPT", model="copilot"))
-            log_content = (Path(temp) / "diagnostics" / "gateway-c14.jsonl").read_text("utf-8")
+            log_content = (Path(temp) / "diagnostics" / "gateway-debug.jsonl").read_text("utf-8")
             self.assertIn('"fallback":"no_replay"', log_content)
             self.assertNotIn("SECRET_USER_PROMPT", log_content)
         self.assertEqual(len(attempts), 1)
@@ -171,7 +195,7 @@ class C14DiagnosticsTests(unittest.TestCase):
             client._driver, "create_completion", side_effect=retry
         ):
             self.assertEqual(list(client.stream("SECRET_USER_PROMPT", model="copilot")), ["OK"])
-            log_content = (Path(temp) / "diagnostics" / "gateway-c14.jsonl").read_text("utf-8")
+            log_content = (Path(temp) / "diagnostics" / "gateway-debug.jsonl").read_text("utf-8")
             self.assertIn('"fallback":"refresh_token_pre_send"', log_content)
             self.assertNotIn("SECRET_USER_PROMPT", log_content)
         self.assertEqual(len(attempts), 2)
@@ -214,6 +238,21 @@ class C14DiagnosticsTests(unittest.TestCase):
             self.assertEqual(next(stream), "partial")
             with self.assertRaisesRegex(RuntimeError, "COPILOT_STREAM_INCOMPLETE"):
                 list(stream)
+
+    def test_upstream_completion_without_conversation_id_logs_explicit_null(self):
+        driver = Copilot()
+        frames = [b'{"type":3,"invocationId":"0"}\x1e']
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"COPILOT_SESSION_DIR": temp, "COPILOT_DEBUG_LOG": "1"}
+        ), patch.object(driver, "_recv_frame", side_effect=lambda *_: frames.pop(0)):
+            identifier = new_diagnostic_id()
+            self.assertEqual(list(driver._read_stream(object(), timeout=10, diagnostic_id=identifier)), [])
+            records = [json.loads(row) for row in (Path(temp) / "diagnostics" / "gateway-debug.jsonl").read_text("utf-8").splitlines()]
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["event"], "upstream_record")
+            self.assertIsNone(records[0]["parser_conversation_id"])
+            self.assertIsNone(records[0]["record_conversation_id"])
+            self.assertTrue(records[0]["parser_done"])
 
     def test_sensitive_transport_errors_do_not_reach_http(self):
         secret = RuntimeError("https://substrate.office.com/?access_token=SECRET")

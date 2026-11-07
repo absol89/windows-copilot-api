@@ -1,10 +1,11 @@
-"""C14 bounded, metadata-only gateway diagnostics.
+"""Bounded, metadata-only gateway diagnostics for Eve debug builds.
 
 No messages, reply text, tokens, socket URLs, account identifiers, raw errors,
 conversation IDs or HTTP headers are ever serialized. The local diagnostic id
 is independent of all Microsoft request/conversation identifiers.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -19,7 +20,8 @@ _MAX_BYTES = 512 * 1024
 _ALLOWED_EVENTS = frozenset({
     "http_request", "auth_checked", "auth_rejected", "route_checked",
     "socket_connect", "socket_connected", "chat_sent", "upstream_complete",
-    "upstream_failure", "fallback_decision", "http_result",
+    "upstream_failure", "fallback_decision", "http_result", "outbound_frame",
+    "upstream_record", "auth_shape",
 })
 _ALLOWED_FIELDS = {
     "account": {"consumer", "organization", "unknown"},
@@ -33,12 +35,57 @@ _ALLOWED_FIELDS = {
         "http_rejected_pre_send", "hub_auth_rejected_after_send",
         "upstream_rejected", "socket_failure", "stream_timeout",
         "stream_incomplete", "human_verification", "unexpected",
+        "model_route_unverified",
     },
     "fallback": {
         "none", "refresh_token_pre_send", "no_replay", "manual_sign_in",
     },
     "attempt": {"first", "one_preconnect_refresh"},
 }
+_ID_FIELDS = frozenset({
+    "conversation_id", "request_id", "client_session_id", "upstream_conversation_id",
+    "record_conversation_id", "item_conversation_id", "parser_conversation_id",
+    "account_fingerprint", "tenant_id", "oid", "requested_conversation_id",
+    "wire_conversation_id",
+})
+_SECRET_FIELDS = frozenset({"access_token", "gateway_secret"})
+_DIGEST_FIELDS = frozenset({"prompt_sha256", "frame_sha256", "reply_sha256"})
+_COUNT_FIELDS = frozenset({"prompt_chars", "reply_chars", "message_count", "record_type", "frame_type"})
+_BOOL_FIELDS = frozenset({"start_of_session", "parser_done", "parser_error", "record_has_messages"})
+_TEXT_FIELDS = {
+    "model": re.compile(r"^[A-Za-z0-9_.-]{1,80}$"),
+    "tone": re.compile(r"^[A-Za-z0-9_.-]{1,80}$"),
+    "license_type": re.compile(r"^[A-Za-z0-9_.-]{1,80}$"),
+    "scenario": re.compile(r"^[A-Za-z0-9_.-]{1,80}$"),
+    "agent_host": re.compile(r"^[A-Za-z0-9_.-]{1,80}$"),
+    "product": re.compile(r"^[A-Za-z0-9_.-]{1,80}$"),
+    "source": re.compile(r"^(officeweb|copilotcom)$"),
+    "locale": re.compile(r"^[a-z]{2}-[a-z]{2}$"),
+    "frame_target": re.compile(r"^(chat|unknown)$"),
+    "record_target": re.compile(r"^(update|other|none)$"),
+    "record_keys": re.compile(r"^[A-Za-z0-9_,]{0,200}$"),
+    "item_keys": re.compile(r"^[A-Za-z0-9_,]{0,200}$"),
+}
+
+
+def id_marker(value) -> str | None:
+    """Preserve literal null, empty and missing separately; hash present identifiers."""
+    if value is None:
+        return None
+    if value == "":
+        return "[empty]"
+    return "sha256:" + hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:16]
+
+
+def secret_marker(value) -> str | None:
+    """A missing secret must print as null; a present secret never prints its value."""
+    if value is None:
+        return None
+    return "[empty]" if value == "" else "[present: redacted]"
+
+
+def content_digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
 def new_diagnostic_id() -> str:
@@ -46,12 +93,11 @@ def new_diagnostic_id() -> str:
 
 
 def diagnostic_path() -> Path:
-    # C14 debug candidate enables metadata diagnostics by default; set
-    # COPILOT_DEBUG_LOG=0 to disable without changing an account/session.
-    return Path(os.environ.get("COPILOT_SESSION_DIR", "session")) / "diagnostics" / "gateway-c14.jsonl"
+    # Eve sets COPILOT_DEBUG_LOG for its debug flavor; keep a separate bounded file.
+    return Path(os.environ.get("COPILOT_SESSION_DIR", "session")) / "diagnostics" / "gateway-debug.jsonl"
 
 
-def diagnostic_event(diagnostic_id: str, event: str, **fields: str) -> None:
+def diagnostic_event(diagnostic_id: str, event: str, **fields: object) -> None:
     if os.environ.get("COPILOT_DEBUG_LOG", "1") == "0":
         return
     if not re.fullmatch(r"[a-f0-9]{12}", diagnostic_id) or event not in _ALLOWED_EVENTS:
@@ -62,6 +108,19 @@ def diagnostic_event(diagnostic_id: str, event: str, **fields: str) -> None:
         if key in _ALLOWED_FIELDS and isinstance(value, str)
         and value in _ALLOWED_FIELDS[key]
     }
+    for key, value in fields.items():
+        if key in _ID_FIELDS:
+            safe[key] = id_marker(value)
+        elif key in _SECRET_FIELDS:
+            safe[key] = secret_marker(value)
+        elif key in _DIGEST_FIELDS and isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value):
+            safe[key] = value
+        elif key in _COUNT_FIELDS and type(value) is int and 0 <= value <= 1000000:
+            safe[key] = value
+        elif key in _BOOL_FIELDS and type(value) is bool:
+            safe[key] = value
+        elif key in _TEXT_FIELDS and isinstance(value, str) and _TEXT_FIELDS[key].fullmatch(value):
+            safe[key] = value
     line = json.dumps({
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "diagnostic_id": diagnostic_id,

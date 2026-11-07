@@ -124,7 +124,7 @@ class CapabilityTests(unittest.TestCase):
                 return MockSocket()
 
         with patch("copilot.driver.Session", side_effect=MockSession), \
-             patch.object(Copilot, "_read_stream", side_effect=lambda *_args: iter(["OK"])):
+             patch.object(Copilot, "_read_stream", side_effect=lambda *_args, **_kwargs: iter(["OK"])):
             driver = Copilot()
             for tenant, license_type, scenario in (
                 (MSA_TENANT, "Free", "OfficeWebFreeConsumerCopilot"),
