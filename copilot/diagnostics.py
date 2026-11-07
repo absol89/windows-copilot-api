@@ -41,6 +41,15 @@ _ALLOWED_FIELDS = {
         "none", "refresh_token_pre_send", "no_replay", "manual_sign_in",
     },
     "attempt": {"first", "one_preconnect_refresh"},
+    "result_value": {
+        "success", "error", "failure", "invalid_request", "unauthorized",
+        "forbidden", "rate_limited", "server_error", "cancelled", "other",
+        "empty", "non_string",
+    },
+    "result_message_category": {
+        "none", "authorization", "rate_limited", "policy", "unsupported",
+        "invalid_request", "payload_limit", "server_error", "other",
+    },
 }
 _ID_FIELDS = frozenset({
     "conversation_id", "request_id", "client_session_id", "upstream_conversation_id",
@@ -51,7 +60,10 @@ _ID_FIELDS = frozenset({
 _SECRET_FIELDS = frozenset({"access_token", "gateway_secret"})
 _DIGEST_FIELDS = frozenset({"prompt_sha256", "frame_sha256", "reply_sha256"})
 _COUNT_FIELDS = frozenset({"prompt_chars", "reply_chars", "message_count", "record_type", "frame_type"})
-_BOOL_FIELDS = frozenset({"start_of_session", "parser_done", "parser_error", "record_has_messages"})
+_BOOL_FIELDS = frozenset({
+    "start_of_session", "parser_done", "parser_error", "record_has_messages",
+    "result_message_present",
+})
 _TEXT_FIELDS = {
     "model": re.compile(r"^[A-Za-z0-9_.-]{1,80}$"),
     "tone": re.compile(r"^[A-Za-z0-9_.-]{1,80}$"),
@@ -65,7 +77,49 @@ _TEXT_FIELDS = {
     "record_target": re.compile(r"^(update|other|none)$"),
     "record_keys": re.compile(r"^[A-Za-z0-9_,]{0,200}$"),
     "item_keys": re.compile(r"^[A-Za-z0-9_,]{0,200}$"),
+    "result_keys": re.compile(r"^[A-Za-z0-9_,]{0,200}$"),
 }
+
+
+def result_value_marker(value) -> str | None:
+    """Classify an upstream result without printing untrusted response text."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return "non_string"
+    if not value:
+        return "empty"
+    known = {
+        "success": "success", "error": "error", "failed": "failure",
+        "failure": "failure", "invalidrequest": "invalid_request",
+        "unauthorized": "unauthorized", "forbidden": "forbidden",
+        "toomanyrequests": "rate_limited", "ratelimited": "rate_limited",
+        "throttled": "rate_limited", "internalservererror": "server_error",
+        "cancelled": "cancelled", "canceled": "cancelled",
+    }
+    return known.get(value.replace("_", "").replace("-", "").lower(), "other")
+
+
+def result_message_category(value) -> str:
+    """Only log a coarse classification of a potentially sensitive error message."""
+    if not isinstance(value, str) or not value:
+        return "none"
+    message = value.lower()
+    if any(word in message for word in ("unauthorized", "unauthenticated", "token", "authentication", "sign in")):
+        return "authorization"
+    if any(word in message for word in ("rate limit", "quota", "throttl", "too many requests", "429")):
+        return "rate_limited"
+    if any(word in message for word in ("policy", "permission", "not allowed", "not permitted", "blocked by")):
+        return "policy"
+    if any(word in message for word in ("unsupported", "not supported", "unavailable for")):
+        return "unsupported"
+    if any(word in message for word in ("invalid", "bad request", "malformed")):
+        return "invalid_request"
+    if any(word in message for word in ("too long", "too large", "exceeds", "length limit", "size limit")):
+        return "payload_limit"
+    if any(word in message for word in ("internal server", "service unavailable", "server error")):
+        return "server_error"
+    return "other"
 
 
 def id_marker(value) -> str | None:
@@ -109,7 +163,9 @@ def diagnostic_event(diagnostic_id: str, event: str, **fields: object) -> None:
         and value in _ALLOWED_FIELDS[key]
     }
     for key, value in fields.items():
-        if key in _ID_FIELDS:
+        if key == "result_value" and value is None:
+            safe[key] = None
+        elif key in _ID_FIELDS:
             safe[key] = id_marker(value)
         elif key in _SECRET_FIELDS:
             safe[key] = secret_marker(value)

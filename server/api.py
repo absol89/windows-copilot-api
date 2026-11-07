@@ -172,7 +172,7 @@ def _account_capabilities():
         auth["expires_at"] > time.time()
     )
     return {
-        "gateway_build": "c18",
+        "gateway_build": "c19",
         "diagnostics_enabled": os.environ.get("COPILOT_DEBUG_LOG", "1") != "0",
         "authenticated": cached,
         "auth_status": "cached" if cached else "sign_in_required",

@@ -20,8 +20,10 @@ from curl_cffi.curl import CurlError
 from curl_cffi.requests import CurlWsFlag, Session
 
 from .models import AbstractProvider, Conversation, ImageType
-from .diagnostics import diagnostic_event, new_diagnostic_id
-from .diagnostics import content_digest
+from .diagnostics import (
+    content_digest, diagnostic_event, new_diagnostic_id,
+    result_message_category, result_value_marker,
+)
 from .protocol import (
     CHATHUB_URL, HANDSHAKE, HUB_PARAMS, MSA_TENANT, PING, VARIANTS,
     TurnParser, chat_frame, chat_origin, encode, split_records,
@@ -248,6 +250,16 @@ class Copilot(AbstractProvider):
                     item = record.get("item") if isinstance(record.get("item"), dict) else {}
                     safe_keys = {"type", "target", "arguments", "item", "error", "invocationId",
                                  "conversationId", "result", "messages", "writeAtCursor"}
+                    result_fields = {}
+                    if record.get("type") == 2:
+                        result = item.get("result") if isinstance(item.get("result"), dict) else {}
+                        message = result.get("message")
+                        result_fields = {
+                            "result_value": result_value_marker(result.get("value")),
+                            "result_keys": ",".join(sorted({"value", "message", "code", "errorCode"}.intersection(result))),
+                            "result_message_present": bool(message),
+                            "result_message_category": result_message_category(message),
+                        }
                     diagnostic_event(
                         diagnostic_id, "upstream_record",
                         record_type=record.get("type") if type(record.get("type")) is int else 0,
@@ -260,6 +272,7 @@ class Copilot(AbstractProvider):
                         item_keys=",".join(sorted(safe_keys.intersection(item.keys()))),
                         record_has_messages=bool(item.get("messages") or record.get("arguments")),
                         parser_done=parser.done, parser_error=parser.error is not None,
+                        **result_fields,
                     )
                     records_logged += 1
                 if parser.error:

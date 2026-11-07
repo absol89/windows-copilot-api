@@ -254,6 +254,44 @@ class C14DiagnosticsTests(unittest.TestCase):
             self.assertIsNone(records[0]["record_conversation_id"])
             self.assertTrue(records[0]["parser_done"])
 
+    def test_upstream_failure_logs_only_sanitized_result_details(self):
+        driver = Copilot()
+        frames = [
+            b'{"type":2,"item":{"conversationId":"TOP_SECRET_CONVERSATION_ID",'
+            b'"result":{"value":"InvalidRequest","message":'
+            b'"TOP_SECRET_COMPANY_DOCUMENT invalid request"}}}\x1e',
+        ]
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"COPILOT_SESSION_DIR": temp, "COPILOT_DEBUG_LOG": "1"}
+        ), patch.object(driver, "_recv_frame", side_effect=lambda *_: frames.pop(0)):
+            identifier = new_diagnostic_id()
+            with self.assertRaises(RuntimeError):
+                list(driver._read_stream(object(), timeout=10, diagnostic_id=identifier))
+            content = (Path(temp) / "diagnostics" / "gateway-debug.jsonl").read_text("utf-8")
+            self.assertNotIn("TOP_SECRET_COMPANY_DOCUMENT", content)
+            self.assertNotIn("TOP_SECRET_CONVERSATION_ID", content)
+            record = json.loads(content)
+            self.assertEqual(record["result_value"], "invalid_request")
+            self.assertEqual(record["result_keys"], "message,value")
+            self.assertTrue(record["result_message_present"])
+            self.assertEqual(record["result_message_category"], "invalid_request")
+            self.assertTrue(record["parser_error"])
+
+    def test_upstream_unknown_result_value_is_not_disclosed(self):
+        driver = Copilot()
+        frames = [b'{"type":2,"item":{"result":{"value":"TOP_SECRET_OPAQUE_VALUE"}}}\x1e']
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"COPILOT_SESSION_DIR": temp, "COPILOT_DEBUG_LOG": "1"}
+        ), patch.object(driver, "_recv_frame", side_effect=lambda *_: frames.pop(0)):
+            with self.assertRaises(RuntimeError):
+                list(driver._read_stream(object(), timeout=10, diagnostic_id=new_diagnostic_id()))
+            content = (Path(temp) / "diagnostics" / "gateway-debug.jsonl").read_text("utf-8")
+            self.assertNotIn("TOP_SECRET_OPAQUE_VALUE", content)
+            record = json.loads(content)
+            self.assertEqual(record["result_value"], "other")
+            self.assertFalse(record["result_message_present"])
+            self.assertEqual(record["result_message_category"], "none")
+
     def test_sensitive_transport_errors_do_not_reach_http(self):
         secret = RuntimeError("https://substrate.office.com/?access_token=SECRET")
         message = _safe_upstream_message(secret)
