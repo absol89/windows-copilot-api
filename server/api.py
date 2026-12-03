@@ -8,9 +8,9 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from copilot import CopilotClient
-from copilot.auth import read_cached_auth
+from copilot.auth import auth_status, read_cached_auth, renew_auth
 from copilot.capabilities import (
-    account_fingerprint,
+    account_fingerprint, account_fingerprint_aliases,
     available_models,
     discovery_complete,
     model_payload,
@@ -20,7 +20,7 @@ from copilot.capabilities import (
 from copilot.client import PreflightRefused
 from copilot.driver import ClearanceRequired
 from copilot.driver import AuthExpired
-from copilot.diagnostics import content_digest, diagnostic_event, new_diagnostic_id
+from copilot.diagnostics import content_digest, diagnostic_event, diagnostics_enabled, new_diagnostic_id
 from copilot.protocol import MSA_TENANT
 
 from .auth import GatewayAuthMiddleware
@@ -33,7 +33,7 @@ from .openai_format import (
 )
 from .prompt import messages_to_prompt
 from .ratelimit import TokenBucket
-from .schemas import ChatCompletionRequest, ModelDiscoveryRequest
+from .schemas import AuthRenewRequest, ChatCompletionRequest, ModelDiscoveryRequest
 
 app = FastAPI(title="Copilot OpenAI-compatible API", version="1.0.0")
 app.add_middleware(GatewayAuthMiddleware)
@@ -172,12 +172,15 @@ def _account_capabilities():
         auth["expires_at"] > time.time()
     )
     return {
-        "gateway_build": "c19",
-        "diagnostics_enabled": os.environ.get("COPILOT_DEBUG_LOG", "1") != "0",
+        "gateway_build": "c28",
+        "diagnostics_enabled": diagnostics_enabled(),
         "authenticated": cached,
         "auth_status": "cached" if cached else "sign_in_required",
+        # Whether an expired token can still renew silently, and for how long.
+        **auth_status(auth),
         "account_type": account_type,
         "account_fingerprint": account_fingerprint(auth),
+        "account_fingerprint_aliases": list(account_fingerprint_aliases(auth)),
         "tenant": tenant,
         "license_type": auth.get("license_type"),
         "scenario": auth.get("scenario"),
@@ -195,6 +198,18 @@ def health():
 @app.get("/v1/capabilities")
 def capabilities():
     return _account_capabilities()
+
+
+@app.post("/v1/auth/renew")
+def renew(req: AuthRenewRequest):
+    """Renew the sign-in for an idle or about-to-send Eve.
+
+    Token endpoint and headless profile only: no chat request goes upstream and
+    no window opens. ``auth_state`` adds ``offline`` or ``account_mismatch``
+    when that is what stopped this attempt.
+    """
+    outcome = renew_auth(extend=req.extend, use_profile=req.profile)
+    return {**_account_capabilities(), "auth_state": outcome["auth_state"]}
 
 
 @app.post("/v1/capabilities/models")
@@ -285,6 +300,7 @@ def root():
             "/health",
             "/v1/capabilities",
             "/v1/capabilities/models",
+            "/v1/auth/renew",
             "/v1/models",
             "/v1/chat/completions",
         ],

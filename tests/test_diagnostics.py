@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
@@ -27,6 +28,119 @@ WORK_AUTH = {
 
 
 class C14DiagnosticsTests(unittest.TestCase):
+    def test_c20_full_request_capture_is_opt_in_one_shot_and_redacts_url_credentials(self):
+        from copilot.request_capture import capture_request_if_armed
+        from copilot.protocol import HANDSHAKE, PING, chat_frame, encode
+
+        with tempfile.TemporaryDirectory() as temp, patch.dict(
+            os.environ, {"COPILOT_SESSION_DIR": temp, "COPILOT_DEBUG_LOG": "1"}
+        ):
+            directory = Path(temp) / "diagnostics"
+            directory.mkdir()
+            identifier = new_diagnostic_id()
+            frame = encode(chat_frame("SAFE USER MESSAGE AND TOOL CATALOG", "request-id", "session-id", True))
+            url = ("wss://substrate.office.com/m365Copilot/Chathub/SECRET_OID@SECRET_TENANT"
+                   "?access_token=SECRET_BEARER&XRoutingParameterSessionKey=SECRET_OID"
+                   "&ConversationId=new-uuid&source=officeweb&variants=a%2Cb")
+
+            capture_request_if_armed(identifier, url, "https://copilot.cloud.microsoft", HANDSHAKE, PING, frame)
+            self.assertFalse((directory / f"request-{identifier}.json").exists())
+
+            marker = directory / "capture-next-request.json"
+            marker.write_text(json.dumps({
+                "schema": "eve.copilot-request-capture-arm/1",
+                "created_at_utc": datetime.now(timezone.utc).isoformat(),
+            }), encoding="utf-8")
+            capture_request_if_armed(identifier, url, "https://copilot.cloud.microsoft", HANDSHAKE, PING, frame)
+            self.assertFalse(marker.exists())
+            result_path = directory / f"request-{identifier}.json"
+            result_text = result_path.read_text(encoding="utf-8")
+            self.assertNotIn("SECRET_BEARER", result_text)
+            self.assertNotIn("SECRET_OID", result_text)
+            self.assertNotIn("SECRET_TENANT", result_text)
+            result = json.loads(result_text)
+            self.assertEqual(result["schema"], "eve.copilot-request-capture/1")
+            self.assertEqual(result["websocket_connect"]["explicit_headers"]["Origin"],
+                             "https://copilot.cloud.microsoft")
+            query = {item["name"]: item["value"] for item in result["websocket_connect"]["url"]["query_parameters"]}
+            self.assertEqual(query["access_token"], "[REDACTED]")
+            self.assertEqual(query["source"], "officeweb")
+            self.assertEqual(query["variants"], "a,b")
+            self.assertEqual(result["outbound_signalr_frames"][2]["json"], json.loads(frame.rstrip(b"\x1e")))
+            self.assertIn("SAFE USER MESSAGE", result_text)
+            log_text = (directory / "gateway-debug.jsonl").read_text(encoding="utf-8")
+            self.assertNotIn("SAFE USER MESSAGE", log_text)
+            self.assertNotIn("SECRET", log_text)
+            self.assertEqual(json.loads(log_text)["capture_status"], "captured")
+
+    def test_c20_expired_capture_marker_is_consumed_without_writing(self):
+        from copilot.request_capture import capture_request_if_armed
+        from copilot.protocol import HANDSHAKE, PING, encode
+
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
+            "COPILOT_SESSION_DIR": temp, "COPILOT_DEBUG_LOG": "1"
+        }):
+            directory = Path(temp) / "diagnostics"
+            directory.mkdir()
+            marker = directory / "capture-next-request.json"
+            marker.write_text(json.dumps({
+                "schema": "eve.copilot-request-capture-arm/1",
+                "created_at_utc": (datetime.now(timezone.utc) - timedelta(minutes=11)).isoformat(),
+            }), encoding="utf-8")
+            capture_request_if_armed(new_diagnostic_id(),
+                "wss://substrate.office.com/m365Copilot/Chathub/oid@tenant?access_token=secret",
+                "https://copilot.cloud.microsoft", HANDSHAKE, PING, encode({"type": 4}))
+            self.assertFalse(marker.exists())
+            self.assertEqual(list(directory.glob("request-*.json")), [])
+
+    def test_c20_driver_captures_exact_chat_frame_sent_on_socket(self):
+        sockets = []
+
+        class FakeSocket:
+            def __init__(self):
+                self.sent = []
+
+            def send(self, body, _flags):
+                self.sent.append(body)
+
+        class FakeSession:
+            def __init__(self, **_kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def ws_connect(self, _url):
+                socket = FakeSocket()
+                sockets.append(socket)
+                return socket
+
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
+            "COPILOT_SESSION_DIR": temp, "COPILOT_DEBUG_LOG": "1"
+        }), patch("copilot.driver.Session", side_effect=FakeSession), patch.object(
+            Copilot, "_read_stream", side_effect=lambda *_, **_kw: iter(["OK"])
+        ):
+            directory = Path(temp) / "diagnostics"
+            directory.mkdir()
+            (directory / "capture-next-request.json").write_text(json.dumps({
+                "schema": "eve.copilot-request-capture-arm/1",
+                "created_at_utc": datetime.now(timezone.utc).isoformat(),
+            }), encoding="utf-8")
+            driver = Copilot()
+            self.assertEqual(list(driver.create_completion("compare the two machines", **WORK_AUTH)), ["OK"])
+            self.assertEqual(list(driver.create_completion("no second capture", **WORK_AUTH)), ["OK"])
+            files = list(directory.glob("request-*.json"))
+            self.assertEqual(len(files), 1)
+            captured = json.loads(files[0].read_text(encoding="utf-8"))
+            self.assertEqual(captured["outbound_signalr_frames"][2]["json"],
+                             json.loads(sockets[0].sent[2].rstrip(b"\x1e")))
+            self.assertEqual(len(sockets), 2)
+            self.assertEqual(len(sockets[0].sent), 3)
+            self.assertEqual(len(sockets[1].sent), 3)
+
     def test_auth_retry_requires_explicit_handshake_status_not_token_digits(self):
         self.assertTrue(_confirmed_preconnect_auth_rejection(
             RuntimeError("WebSocket handshake HTTP response code: 401")))
@@ -86,6 +200,36 @@ class C14DiagnosticsTests(unittest.TestCase):
         ):
             diagnostic_event(new_diagnostic_id(), "http_request", conversation="new")
             self.assertFalse((Path(temp) / "diagnostics").exists())
+
+    def test_c22_unset_or_non_debug_flag_never_writes_diagnostics_or_captures(self):
+        from copilot.request_capture import capture_request_if_armed
+        from copilot.protocol import HANDSHAKE, PING, encode
+
+        for debug_value in (None, "0", "true", "yes", "2"):
+            with self.subTest(debug_value=debug_value), tempfile.TemporaryDirectory() as temp:
+                env = {"COPILOT_SESSION_DIR": temp}
+                if debug_value is not None:
+                    env["COPILOT_DEBUG_LOG"] = debug_value
+                with patch.dict(os.environ, env, clear=True):
+                    # A stale/forged operator marker must not enable logging on a
+                    # normal build, even when a complete request is constructed.
+                    directory = Path(temp) / "diagnostics"
+                    directory.mkdir()
+                    marker = directory / "capture-next-request.json"
+                    marker.write_text(json.dumps({
+                        "schema": "eve.copilot-request-capture-arm/1",
+                        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+                    }), encoding="utf-8")
+                    identifier = new_diagnostic_id()
+                    diagnostic_event(identifier, "http_request", access_token="SECRET_TOKEN")
+                    capture_request_if_armed(
+                        identifier, "wss://substrate.office.com/?access_token=SECRET_TOKEN",
+                        "https://copilot.cloud.microsoft", HANDSHAKE, PING,
+                        encode({"type": 4, "content": "SECRET_COMPANY_PROMPT"}),
+                    )
+                    self.assertTrue(marker.exists())
+                    self.assertEqual(sorted(path.name for path in directory.iterdir()),
+                                     ["capture-next-request.json"])
 
     def test_work_account_request_id_matches_client_session_uuid(self):
         observations = []

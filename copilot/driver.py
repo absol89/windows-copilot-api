@@ -24,6 +24,7 @@ from .diagnostics import (
     content_digest, diagnostic_event, new_diagnostic_id,
     result_message_category, result_value_marker,
 )
+from .request_capture import capture_request_if_armed
 from .protocol import (
     CHATHUB_URL, HANDSHAKE, HUB_PARAMS, MSA_TENANT, PING, VARIANTS,
     TurnParser, chat_frame, chat_origin, encode, split_records,
@@ -196,6 +197,10 @@ class Copilot(AbstractProvider):
                     start_of_session=start_of_session, tone=tone,
                     source=frame["arguments"][0]["source"],
                     locale=frame["arguments"][0]["message"]["locale"],
+                )
+                capture_request_if_armed(
+                    diagnostic_id, websocket_url, chat_origin(tenant),
+                    HANDSHAKE, PING, frame_bytes,
                 )
                 wss.send(frame_bytes, CurlWsFlag.TEXT)
                 diagnostic_event(diagnostic_id, "chat_sent", stage="sent", conversation_id=conversation_id)

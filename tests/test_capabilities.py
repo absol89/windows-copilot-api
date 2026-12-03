@@ -12,6 +12,7 @@ from copilot.auth import auth_from_token_response
 from copilot.capabilities import MODEL_CATALOG
 from copilot.capabilities import (
     account_fingerprint,
+    account_fingerprint_aliases,
     available_models,
     resolve_model,
     save_discovered_models,
@@ -249,6 +250,34 @@ class CapabilityTests(unittest.TestCase):
                     conversation_id="dddddddd-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
                     expected_account_fingerprint=account
                 ))
+        self.assertEqual(len(calls), 1)
+
+    def test_legacy_anchor_fingerprint_is_accepted_only_for_the_same_oid(self):
+        client = CopilotClient(interactive_clear=False)
+        auth = {
+            "access_token": "opaque", "oid": "same-person",
+            "tenant": MSA_TENANT, "anchor": "Oid:same-person@oauth-anchor-tenant",
+        }
+        aliases = account_fingerprint_aliases(auth)
+        self.assertEqual(len(aliases), 1)
+        self.assertNotEqual(aliases[0], account_fingerprint(auth))
+        calls = []
+        def driver(_prompt, **kwargs):
+            calls.append(kwargs)
+            yield "OK"
+        with patch.object(client, "_fresh_auth", return_value=auth), \
+             patch.object(client._driver, "create_completion", side_effect=driver):
+            self.assertEqual(list(client.stream(
+                "Continue", model="copilot", conversation_id="dddddddd-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                expected_account_fingerprint=aliases[0])), ["OK"])
+        self.assertEqual(len(calls), 1)
+        changed = {**auth, "oid": "another-person"}
+        with patch.object(client, "_fresh_auth", return_value=changed), \
+             patch.object(client._driver, "create_completion", side_effect=driver):
+            with self.assertRaisesRegex(RuntimeError, "COPILOT_ACCOUNT_CHANGED"):
+                list(client.stream("Continue", model="copilot",
+                                   conversation_id="dddddddd-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                                   expected_account_fingerprint=aliases[0]))
         self.assertEqual(len(calls), 1)
 
 

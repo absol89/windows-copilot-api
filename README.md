@@ -23,9 +23,12 @@ sign-in and report that authentication is still required.
 Interactive gateway authorization is **explicit**: run python -m copilot login
 or CopilotEveGateway.exe --login on Windows. This authorization uses its
 own persistent browser context, **not the user's ordinary Edge/Chrome profile**.
-ParadigmEve may independently open copilot.com in the user's selected normal
-browser/profile. That tab does **not** transfer credentials to the local
-gateway. No browser cookies are silently imported or scraped.
+ParadigmEve selects the gateway-owned **Microsoft Edge** private profile for
+Copilot authorization, regardless of the ordinary Eve Browser preference.
+Opening the model picker or selecting the Copilot provider is passive and
+does not launch a browser; only an explicit Sign in/Reconnect action opens
+Edge. A normal Copilot website login does **not** authorize the gateway.
+No browser cookies are silently imported or scraped.
 
 GET /v1/models lists the baseline Auto, Quick response and Think deeper
 modes, plus named models previously declared for the **same gateway account**.
@@ -68,6 +71,16 @@ accepts `expected_account_fingerprint` (an opaque SHA-256 scope returned by
 Microsoft. No access token, OID or email is returned as account identity.
 The host must durably bind returned IDs to its own session and refuse ambiguous
 retries; the gateway does not infer a conversation from recent Chrome tabs.
+
+**C23 account continuity repair (local debug candidate):** when refreshing an
+access token for the same account, preserve the tenant, license and route
+observed in the Microsoft Chathub session. The OAuth anchor tenant is not a
+substitute for that route. Background recapture must not replace a saved
+different account or route, and any contradictory renewed token OID is
+rejected before sending. The host offers an explicit private-Edge reconnect
+to the *original* account for old account-bound conversations; failed turns
+are never automatically replayed. Packaging and installed acceptance remain
+separate from source tests.
 
 > **Unofficial project.** Not affiliated with or endorsed by Microsoft. It automates the consumer Copilot web experience for personal use, so use it responsibly and within Microsoft's terms.
 
@@ -241,6 +254,7 @@ curl http://localhost:8000/v1/chat/completions \
 | `POST` | `/v1/chat/completions` | Chat (supports `"stream": true` and an optional `"conversation_id"`) |
 | `GET`  | `/health` | Gateway readiness, auth/account type and discovered model summary |
 | `GET`  | `/v1/capabilities` | Tenant/license/scenario metadata and currently available models |
+| `POST` | `/v1/auth/renew` | Renew the sign-in without a chat request or a window; reports `auth_state` |
 | `POST` | `/v1/capabilities/models` | Persist model-picker labels explicitly observed for this signed-in account |
 | `GET`  | `/v1/models` | OpenAI-compatible list of baseline and account-discovered Copilot modes/models |
 
@@ -289,19 +303,19 @@ successful live chat or approval for use with company data**; organizational
 use must follow the organization's IT/security policies. A failure on a first
 request can leave its conversation identity uncertain; do not replay it.
 
-### Eve C14 organizational chat diagnostics
+### Eve C22 debug-only organizational chat diagnostics
 
-The C14 Windows test gateway generates a *local* 12-character diagnostic ID for
-each request and appends that ID to errors shown in Eve. It writes a bounded
-metadata-only JSON-lines log to:
+The gateway generates a *local* 12-character diagnostic ID for each request
+and appends that ID to errors shown in Eve. **Only the Eve `-debug` build**
+passes `COPILOT_DEBUG_LOG=1` to write bounded metadata-only JSON-lines logs to:
 
-`%APPDATA%\ParadigmEve\copilot-gateway\session\diagnostics\gateway-c14.jsonl`
+`%APPDATA%\ParadigmEve\copilot-gateway\session\diagnostics\gateway-debug.jsonl`
 
-Actual location is the gateway's `COPILOT_SESSION_DIR/diagnostics/gateway-c14.jsonl`.
+Actual location is the gateway's `COPILOT_SESSION_DIR/diagnostics/gateway-debug.jsonl`.
 View the last 40 events on that computer using PowerShell:
 
 ```powershell
-$log = Join-Path $env:APPDATA 'ParadigmEve\copilot-gateway\session\diagnostics\gateway-c14.jsonl'
+$log = Join-Path $env:APPDATA 'ParadigmEve\copilot-gateway\session\diagnostics\gateway-debug.jsonl'
 if (Test-Path $log) { Get-Content $log -Tail 40 }
 ```
 
@@ -309,7 +323,11 @@ Events identify an isolated diagnostic ID, account class (consumer/work),
 new/existing conversation, request-ID shape, connection stage, and fallback
 decision. **Never** log content, Microsoft user/account/tenant IDs, cookies,
 tokens, prompt text, WebSocket URLs, or upstream error text. The log rotates
-when it reaches 512 KiB. Set `COPILOT_DEBUG_LOG=0` to disable it.
+when it reaches 512 KiB. **Unset, `0`, or anything except exact `1` disables
+logging.** Full-request capture separately requires a fresh, manually armed
+marker and the same debug flag. Dev/shipping Eve cannot write a capture and
+refuses reuse of an already-running debug gateway. Older debug files are not
+deleted automatically; the separate auth cache is outside this toggle.
 
 Fallback policy: only a verified HTTP 401/403 when **opening** the socket
 allows *one* account-checked token refresh and retry. After chat transmission,

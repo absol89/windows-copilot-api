@@ -21,7 +21,7 @@ _ALLOWED_EVENTS = frozenset({
     "http_request", "auth_checked", "auth_rejected", "route_checked",
     "socket_connect", "socket_connected", "chat_sent", "upstream_complete",
     "upstream_failure", "fallback_decision", "http_result", "outbound_frame",
-    "upstream_record", "auth_shape",
+    "upstream_record", "auth_shape", "request_capture",
 })
 _ALLOWED_FIELDS = {
     "account": {"consumer", "organization", "unknown"},
@@ -50,6 +50,7 @@ _ALLOWED_FIELDS = {
         "none", "authorization", "rate_limited", "policy", "unsupported",
         "invalid_request", "payload_limit", "server_error", "other",
     },
+    "capture_status": {"captured", "too_large", "failed"},
 }
 _ID_FIELDS = frozenset({
     "conversation_id", "request_id", "client_session_id", "upstream_conversation_id",
@@ -151,8 +152,13 @@ def diagnostic_path() -> Path:
     return Path(os.environ.get("COPILOT_SESSION_DIR", "session")) / "diagnostics" / "gateway-debug.jsonl"
 
 
+def diagnostics_enabled() -> bool:
+    """Fail closed: only Eve's compiled debug flavor opts in with exact '1'."""
+    return os.environ.get("COPILOT_DEBUG_LOG") == "1"
+
+
 def diagnostic_event(diagnostic_id: str, event: str, **fields: object) -> None:
-    if os.environ.get("COPILOT_DEBUG_LOG", "1") == "0":
+    if not diagnostics_enabled():
         return
     if not re.fullmatch(r"[a-f0-9]{12}", diagnostic_id) or event not in _ALLOWED_EVENTS:
         return

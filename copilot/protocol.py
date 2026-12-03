@@ -22,6 +22,7 @@ protocol, recapture it and update this file.
 """
 
 import json
+import sys
 import time
 from datetime import datetime
 from typing import List, Optional, Union
@@ -134,9 +135,49 @@ def _client_info(session_id: str) -> dict:
     }
 
 
+def _windows_time_zone_id() -> Optional[str]:
+    """Return the invariant Windows time-zone key, not its localized display name.
+
+    ``datetime.tzname()`` is localized on Windows; the Chathub payload needs a
+    stable identifier across installations with different Windows UI languages.
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\TimeZoneInformation",
+        ) as key:
+            value, kind = winreg.QueryValueEx(key, "TimeZoneKeyName")
+        if kind != winreg.REG_SZ or not isinstance(value, str):
+            return None
+        identifier = value.strip("\x00 ")
+        if not identifier:
+            return None
+        # Accept only a real OS time-zone ID, never an arbitrary registry string.
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Time Zones" + "\\" + identifier,
+        ):
+            pass
+        return identifier
+    except (OSError, ValueError):
+        return None
+
+
 def _location_info() -> dict:
     now = datetime.now().astimezone()
     offset = now.utcoffset()
+    windows_id = _windows_time_zone_id()
+    if sys.platform == "win32":
+        # Never fall back to a language-dependent name on Windows. If its ID is
+        # unavailable, UTC and a zero offset describe the same time zone.
+        return {
+            "timeZoneOffset": offset.total_seconds() / 3600 if offset and windows_id else 0,
+            "timeZone": windows_id or "UTC",
+        }
     return {
         "timeZoneOffset": offset.total_seconds() / 3600 if offset else 0,
         "timeZone": now.tzname() or "UTC",

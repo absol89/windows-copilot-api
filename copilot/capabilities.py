@@ -112,6 +112,28 @@ def account_fingerprint(auth: Optional[dict] = None) -> Optional[str]:
     return hashlib.sha256((tenant + "\0" + oid).encode("utf-8")).hexdigest()
 
 
+def account_fingerprint_aliases(auth: Optional[dict] = None) -> tuple[str, ...]:
+    """Prove a legacy OAuth-anchor scope belongs to this same signed-in OID.
+
+    Earlier gateways sometimes wrote the OAuth anchor tenant into the account
+    binding instead of the browser-observed Chathub routing tenant. The alias
+    contains no raw account data, and cannot authorize a different OID. It is
+    not a route choice or permission to substitute consumer for work Copilot.
+    """
+    if auth is None:
+        from .auth import read_cached_auth
+        auth = read_cached_auth()
+    current = account_fingerprint(auth)
+    oid, anchor = auth.get("oid"), auth.get("anchor")
+    if not current or not isinstance(oid, str) or not isinstance(anchor, str) or "@" not in anchor:
+        return ()
+    anchor_tenant = anchor.rsplit("@", 1)[-1]
+    if not anchor_tenant:
+        return ()
+    legacy = hashlib.sha256((anchor_tenant + "\0" + oid).encode("utf-8")).hexdigest()
+    return (legacy,) if legacy != current else ()
+
+
 def load_discovered_model_ids(
     path: Optional[str] = None, account_key: Optional[str] = None
 ) -> tuple[str, ...]:

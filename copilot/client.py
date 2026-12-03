@@ -7,7 +7,7 @@ is the incremental variant.
 
     from copilot import CopilotClient
 
-    client = CopilotClient()                       # loads signed-in auth once
+    client = CopilotClient()                       # reads current signed-in auth for each turn
     r = client.chat("My name is Tomato. Remember it.")
     print(r.text, r.conversation_id)
 
@@ -23,7 +23,6 @@ proxy.
 """
 
 import sys
-import time
 from dataclasses import dataclass, field
 from typing import Generator, List, Optional, Union
 
@@ -36,6 +35,21 @@ from .protocol import MSA_TENANT
 
 class PreflightRefused(RuntimeError):
     """Refused before the request could leave this process; safe to send again."""
+
+
+def _auth_refusal(exc: Exception) -> str:
+    """Word a failed token renewal for the caller; fixed text, never the raw error."""
+    state = getattr(exc, "state", None)
+    if state == "offline":
+        return ("COPILOT_AUTH_OFFLINE: Microsoft could not be reached to renew the Copilot "
+                "sign-in. No message was sent; check the connection and send again.")
+    if str(exc).startswith("COPILOT_ACCOUNT_CHANGED"):
+        return str(exc)
+    if state == "sign_in_required":
+        return ("COPILOT_SIGN_IN_REQUIRED: no Microsoft account is signed in to Eve's Copilot "
+                "gateway. No message was sent.")
+    return ("COPILOT_REAUTH_REQUIRED: Microsoft needs you to sign in again before Copilot can "
+            "continue. No message was sent; reconnect Copilot in Eve, then send again.")
 
 
 def _status(msg: str) -> None:
@@ -112,7 +126,6 @@ class CopilotClient:
         self._proxy = proxy
         self._max_age = max_age
         self._interactive_clear = interactive_clear
-        self._auth: Optional[dict] = None
 
     def stream(
         self,
@@ -143,19 +156,30 @@ class CopilotClient:
         spec = resolve_model(options.pop("model", None))
         for attempt in range(2):
             attempt_label = "first" if attempt == 0 else "one_preconnect_refresh"
-            auth = self._fresh_auth(force=attempt > 0)
+            try:
+                auth = self._fresh_auth(force=attempt > 0)
+            except Exception as exc:
+                # Whatever stopped the renewal, nothing has left this process: the
+                # second attempt only follows a rejection proven before connecting.
+                diagnostic_event(diagnostic_id, "auth_rejected",
+                                 reason=getattr(exc, "state", None) or "renewal_failed",
+                                 fallback="manual_sign_in", outcome="blocked", stage="preflight")
+                raise PreflightRefused(_auth_refusal(exc)) from None
             diagnostic_event(diagnostic_id, "auth_shape", stage="preflight",
                              access_token=auth.get("access_token"), oid=auth.get("oid"),
                              tenant_id=auth.get("tenant"),
                              conversation_id=conversation_id)
             if expected_account is not None:
-                from .capabilities import account_fingerprint
-                if account_fingerprint(auth) != expected_account:
+                from .capabilities import account_fingerprint, account_fingerprint_aliases
+                if expected_account not in (account_fingerprint(auth), *account_fingerprint_aliases(auth)):
                     diagnostic_event(diagnostic_id, "auth_rejected", reason="account_changed",
                                      fallback="none", outcome="blocked", stage="preflight")
                     raise PreflightRefused(
                         "COPILOT_ACCOUNT_CHANGED: the signed-in account no longer matches "
-                        "the account for this Eve conversation. Start a new Eve chat."
+                        "the account for this Eve conversation. No message was sent. "
+                        "Sign back into the original Microsoft account through Eve's "
+                        "Copilot Edge sign-in to continue this chat; use a new Eve chat "
+                        "only if you intentionally changed Microsoft accounts."
                     )
             tenant = auth.get("tenant")
             if not tenant:
@@ -251,11 +275,11 @@ class CopilotClient:
         return ChatReply("".join(text), s.conversation_id, images)
 
     def _fresh_auth(self, force: bool = False) -> dict:
-        """Return current signed-in auth, refreshing it when stale or forced."""
-        now = time.time()
-        if (force or self._auth is None
-                or now - self._auth.get("saved_at", 0) >= self._max_age
-                or now >= self._auth.get("expires_at", 0) - 60):
-            self._auth = load_auth(max_age=self._max_age, proxy=self._proxy,
-                                   auto_login=self._interactive_clear, force=force)
-        return self._auth
+        """Read the gateway-owned snapshot every turn, including explicit re-sign-in.
+
+        The sign-in subprocess updates token.json independently. Caching a second
+        copy here could keep sending under an old account after the user
+        reauthorized the original account in Edge.
+        """
+        return load_auth(max_age=self._max_age, proxy=self._proxy,
+                         auto_login=self._interactive_clear, force=force)

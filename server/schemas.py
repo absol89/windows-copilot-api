@@ -31,3 +31,10 @@ class ChatCompletionRequest(BaseModel):
 
 class ModelDiscoveryRequest(BaseModel):
     models: List[str]
+
+
+class AuthRenewRequest(BaseModel):
+    # Also try to start a new 24-hour chain from the profile shortly before the cap.
+    extend: bool = False
+    # False when a person is waiting on the answer: skip the slow headless profile attempt.
+    profile: bool = True

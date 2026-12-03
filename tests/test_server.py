@@ -18,11 +18,13 @@ class ServerStartupTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def test_health_account_fingerprint_is_opaque_and_account_specific(self):
-        from copilot.capabilities import account_fingerprint
-        auth = { "tenant": "tenant-a", "oid": "person-a", "access_token": "SECRET", "expires_at": 99999999999 }
+        from copilot.capabilities import account_fingerprint, account_fingerprint_aliases
+        auth = { "tenant": "tenant-a", "oid": "person-a", "anchor": "Oid:person-a@oauth-tenant",
+                 "access_token": "SECRET", "expires_at": 99999999999 }
         with patch("server.api.read_cached_auth", return_value=auth):
             capabilities = _account_capabilities()
         self.assertEqual(capabilities["account_fingerprint"], account_fingerprint(auth))
+        self.assertEqual(capabilities["account_fingerprint_aliases"], list(account_fingerprint_aliases(auth)))
         self.assertNotIn("SECRET", str(capabilities))
         self.assertNotIn("person-a", str(capabilities))
 
@@ -56,15 +58,20 @@ class ServerStartupTests(unittest.TestCase):
 
     def test_c14_gateway_health_and_safe_error_trace_without_token_leaks(self):
         from server.api import health
-        with patch("server.api.read_cached_auth", return_value={
+        with patch.dict(os.environ, {"COPILOT_DEBUG_LOG": "1"}), patch("server.api.read_cached_auth", return_value={
             "tenant": "work-tenant", "oid": "oid-secret", "access_token": "secret",
             "expires_at": 99999999999,
             "scenario": "OfficeWebIncludedCopilot", "license_type": "Starter",
         }):
             result = health()
-        self.assertEqual(result["gateway_build"], "c19")
-        self.assertTrue(result["diagnostics_enabled"])
+            self.assertEqual(result["gateway_build"], "c28")
+            self.assertTrue(result["diagnostics_enabled"])
         self.assertNotIn("oid-secret", json.dumps(result))
+
+        with patch.dict(os.environ, {"COPILOT_DEBUG_LOG": "0"}):
+            self.assertFalse(health()["diagnostics_enabled"])
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(health()["diagnostics_enabled"])
 
         with patch("server.api._rate_limited_response", return_value=None), \
              patch("server.api.client.chat", side_effect=RuntimeError(
